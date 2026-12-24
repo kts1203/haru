@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
+  Keyboard,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -13,6 +14,7 @@ import {
   TextInput,
   View,
   useColorScheme,
+  useWindowDimensions,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -344,7 +346,7 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
         )}
 
         <View style={[s.sh, { marginTop: 22 }]}>
-          <Text style={s.label}>이 날 한 일</Text>
+          <Text style={s.label}>{sel === now ? '오늘 한 일' : '이 날 한 일'}</Text>
         </View>
         <TextInput
           ref={logRef}
@@ -409,6 +411,16 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
   const insets = useSafeAreaInsets();
   const [f, setF] = useState({ title: '', date, time: '', people: '', place: '', note: '' });
   const [err, setErr] = useState('');
+  // The sheet is absolutely positioned, so KeyboardAvoidingView can't lift it:
+  // track the keyboard height ourselves and sit the sheet right on top of it.
+  const [kb, setKb] = useState(0);
+  const { height: screenH } = useWindowDimensions();
+  useEffect(() => {
+    const ios = Platform.OS === 'ios';
+    const show = Keyboard.addListener(ios ? 'keyboardWillShow' : 'keyboardDidShow', (e) => setKb(e.endCoordinates.height));
+    const hide = Keyboard.addListener(ios ? 'keyboardWillHide' : 'keyboardDidHide', () => setKb(0));
+    return () => { show.remove(); hide.remove(); };
+  }, []);
   useEffect(() => {
     if (open) {
       setF({ title: ev?.title || '', date: ev?.date || date, time: ev?.time || '', people: ev?.people || '', place: ev?.place || '', note: ev?.note || '' });
@@ -435,9 +447,14 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
 
   return (
     <Modal visible={open} transparent animationType="slide" onRequestClose={onClose}>
-      <KeyboardAvoidingView style={s.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <View style={s.fill}>
         <Pressable style={s.scrim} onPress={onClose} />
-        <View style={[s.sheet, { paddingBottom: 18 + insets.bottom }]}>
+        <View style={[s.sheet, { bottom: kb, maxHeight: screenH - kb - insets.top - 12 }]}>
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={{ paddingBottom: 18 + (kb ? 0 : insets.bottom) }}
+          >
           <View style={s.grab} />
           <Text style={[s.h2, { marginTop: 0 }]}>{ev?.id ? '일정 수정' : '새 일정'}</Text>
           <Field s={s} c={c} label="제목" value={f.title} onChangeText={set('title')} placeholder="예: 민지랑 저녁 약속" autoFocus />
@@ -455,8 +472,9 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
             <Pressable style={s.ghost} onPress={onClose}><Text style={s.body}>취소</Text></Pressable>
             <Pressable style={s.btn} onPress={submit}><Text style={s.btnText}>{ev?.id ? '저장' : '추가'}</Text></Pressable>
           </View>
+          </ScrollView>
         </View>
-      </KeyboardAvoidingView>
+      </View>
     </Modal>
   );
 }
