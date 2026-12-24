@@ -10,16 +10,15 @@ on:
 
 jobs:
   build:
-    # Expo SDK 58 needs Xcode 27 (macOS 26 image). The first run on
-    # macos-latest was never picked up by a hosted runner.
-    runs-on: macos-26
+    # macos-26 (Xcode 27) and macos-latest never got a runner; macos-15 does.
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: "27"
+          xcode-version: latest-stable
 
       - uses: actions/setup-node@v4
         with:
@@ -43,6 +42,8 @@ jobs:
             echo "checked $f"
           done
 
+      # Expo SDK 58 expects Xcode 27; Xcode 26 treats some of its Swift
+      # concurrency checks as errors. Swift 5 language mode makes them warnings.
       - name: Build the app without signing
         run: |
           WS=$(ls -d ios/*.xcworkspace | head -1)
@@ -60,6 +61,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            SWIFT_VERSION=5 \
+            SWIFT_STRICT_CONCURRENCY=minimal \
             build > build.log 2>&1
           CODE=$?
           tail -n 80 build.log
