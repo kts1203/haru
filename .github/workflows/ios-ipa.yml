@@ -10,9 +10,9 @@ on:
 
 jobs:
   build:
-    # The arm64 macOS runners (macos-15, macos-26, macos-latest) often go
-    # unassigned for lack of capacity, so use the separate Intel pool.
-    runs-on: macos-15-intel
+    # GitHub's free macOS runners are often unassigned for lack of capacity.
+    # macos-15 is the label that has been assigned most reliably.
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
