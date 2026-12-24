@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
+  Easing,
   AppState,
   Keyboard,
   KeyboardAvoidingView,
@@ -222,36 +223,41 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
   // A saved day opens read-only, with an edit button; an empty day opens ready to write.
   useEffect(() => { setEditing(!logs[sel]); }, [sel]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Swipe the calendar sideways to change month: the grid follows the finger,
-  // slides out, and the next month slides in. While a sideways drag is on, the
-  // page stops scrolling up and down so the two don't fight.
+  // Swipe the calendar sideways to change month. Last, this and next month sit
+  // side by side in one strip, so the neighbour month is right there as you drag.
+  // calX is the strip's offset from centre; while a sideways drag is on, the page
+  // stops scrolling up and down so the two don't fight.
   const [scrollOn, setScrollOn] = useState(true);
+  const [calW, setCalW] = useState(0);
+  const calWRef = useRef(0);
   const calX = useRef(new Animated.Value(0)).current;
-  const calW = useRef(360);
+  const shifted = useRef(false);
   const slideMonth = useCallback(
     (dir, from = 0) => {
-      const w = calW.current;
+      const w = calWRef.current || 360;
       calX.setValue(from);
-      Animated.timing(calX, { toValue: -dir * w, duration: 150, useNativeDriver: true }).start(() => {
+      Animated.timing(calX, { toValue: -dir * w, duration: 220, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start(() => {
+        shifted.current = true;
         setMonth((p) => new Date(p.getFullYear(), p.getMonth() + dir, 1));
-        calX.setValue(dir * w);
-        requestAnimationFrame(() => Animated.timing(calX, { toValue: 0, duration: 200, useNativeDriver: true }).start());
       });
     },
     [calX, setMonth]
   );
+  // Re-centre the strip in the same commit that swaps in the new months, so nothing flickers.
+  useLayoutEffect(() => {
+    if (shifted.current) { shifted.current = false; calX.setValue(0); }
+  }, [month, calX]);
   const swipe = useMemo(() => {
-    const settle = () => { setScrollOn(true); Animated.spring(calX, { toValue: 0, useNativeDriver: true }).start(); };
+    const settle = () => { setScrollOn(true); Animated.spring(calX, { toValue: 0, useNativeDriver: false }).start(); };
     return PanResponder.create({
       onMoveShouldSetPanResponderCapture: (_, g) => Math.abs(g.dx) > 8 && Math.abs(g.dx) > Math.abs(g.dy),
       onPanResponderGrant: () => setScrollOn(false),
       onPanResponderMove: (_, g) => calX.setValue(g.dx),
       onPanResponderTerminationRequest: () => false,
       onPanResponderRelease: (_, g) => {
-        if (Math.abs(g.dx) > calW.current * 0.2 || Math.abs(g.vx) > 0.4) {
-          setScrollOn(true);
-          slideMonth(g.dx < 0 ? 1 : -1, g.dx);
-        } else settle();
+        setScrollOn(true);
+        if (Math.abs(g.dx) > calWRef.current * 0.2 || Math.abs(g.vx) > 0.4) slideMonth(g.dx < 0 ? 1 : -1, g.dx);
+        else settle();
       },
       onPanResponderTerminate: settle,
     });
@@ -270,9 +276,6 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
 
   const y = month.getFullYear();
   const m = month.getMonth();
-  const first = new Date(y, m, 1).getDay();
-  const weeks = Math.ceil((first + new Date(y, m + 1, 0).getDate()) / 7);
-  const cells = Array.from({ length: weeks * 7 }, (_, i) => ymd(new Date(y, m, 1 - first + i)));
 
   const tomorrow = addDays(now, 1);
   const tmrEvents = events.filter((e) => e.date === tomorrow);
@@ -354,33 +357,23 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
             onPress={() => { openDay(now); setTimeout(() => logRef.current?.focus(), 200); }} />
         )}
 
-        <View style={{ overflow: 'hidden' }} onLayout={(e) => { calW.current = e.nativeEvent.layout.width; }} {...swipe.panHandlers}>
-          <Animated.View style={{ transform: [{ translateX: calX }] }}>
-          <View style={s.wd}>
-            {WD.map((w) => <Text key={w} style={s.wdText}>{w}</Text>)}
-          </View>
-          <View style={s.grid}>
-            {cells.map((d) => {
-              const inMonth = parse(d).getMonth() === m;
-              const isSel = d === sel;
-              const isToday = d === now;
-              const has = !!byDate[d];
-              const lg = !!logs[d];
-              return (
-                <Pressable key={d} style={s.cell} onPress={() => openDay(d)} accessibilityLabel={`${fmtShort(d)}${has ? ', 일정 있음' : ''}${lg ? ', 기록 있음' : ''}`}>
-                  <View style={[s.num, isSel && { backgroundColor: c.btn }, isToday && { backgroundColor: c.red }]}>
-                    <Text style={[s.numText, !inMonth && { color: c.muted, opacity: 0.5 }, (isSel || isToday) && { color: isToday ? '#fff' : c.btnInk, fontWeight: '700' }]}>
-                      {parse(d).getDate()}
-                    </Text>
-                  </View>
-                  <View style={s.dots}>
-                    {has && <View style={[s.dot, { backgroundColor: c.blue }]} />}
-                    {lg && <View style={[s.dot, { backgroundColor: c.muted }]} />}
-                  </View>
-                </Pressable>
-              );
-            })}
-          </View>
+        <View style={s.wd}>
+          {WD.map((w) => <Text key={w} style={s.wdText}>{w}</Text>)}
+        </View>
+        <View
+          style={{ overflow: 'hidden' }}
+          onLayout={(e) => { const w = e.nativeEvent.layout.width; calWRef.current = w; setCalW(w); }}
+          {...swipe.panHandlers}
+        >
+          <Animated.View style={{ flexDirection: 'row', width: calW * 3 || '300%', transform: [{ translateX: Animated.subtract(calX, calW) }] }}>
+            {[-1, 0, 1].map((k) => (
+              <MonthGrid
+                key={`${y}-${m + k}`}
+                {...{ s, c, sel, now, byDate, logs, openDay }}
+                first={new Date(y, m + k, 1)}
+                width={calW || undefined}
+              />
+            ))}
           </Animated.View>
         </View>
 
@@ -509,14 +502,18 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
           <Text style={[s.muted, s.empty]}>2주 안에 잡힌 일정이 없어요.</Text>
         ) : (
           upcoming.map((e) => {
-            const p = parse(e.date);
-            const lbl = e.date < now ? '진행 중' : e.date === now ? '오늘' : e.date === tomorrow ? '내일' : `${p.getMonth() + 1}/${p.getDate()} ${WD[p.getDay()]}`;
+            const md = (d) => { const q = parse(d); return `${q.getMonth() + 1}/${q.getDate()} ${WD[q.getDay()]}`; };
+            const multi = lastDay(e) !== e.date;
+            const lbl = e.date < now ? '진행 중' : e.date === now ? '오늘' : e.date === tomorrow ? '내일' : md(e.date);
             return (
               <Pressable key={e.id} style={s.item} onPress={() => openDay(e.date < now ? now : e.date)}>
-                <Text style={[s.itemTime, { width: 68 }]}>{lbl}</Text>
+                <View style={{ width: 68 }}>
+                  <Text style={s.itemTime}>{multi && e.date >= now ? md(e.date) : lbl}</Text>
+                  {multi && <Text style={[s.itemTime, { fontSize: 12 }]}>~{md(lastDay(e))}</Text>}
+                </View>
                 <View style={s.fill}>
                   <Text style={s.body}>{e.title}</Text>
-                  {!!(e.time || e.people || e.place || dateSpan(e)) && <Text style={s.small}>{[dateSpan(e), timeRange(e), e.people, e.place].filter(Boolean).join(' · ')}</Text>}
+                  {!!(e.time || e.people || e.place) && <Text style={s.small}>{[timeRange(e), e.people, e.place].filter(Boolean).join(' · ')}</Text>}
                 </View>
               </Pressable>
             );
@@ -535,6 +532,38 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
         }}
       />
     </KeyboardAvoidingView>
+  );
+}
+
+// One month of the calendar, always six weeks tall so neighbouring months line up.
+function MonthGrid({ s, c, first, width, sel, now, byDate, logs, openDay }) {
+  const y = first.getFullYear();
+  const m = first.getMonth();
+  const lead = first.getDay();
+  const cells = Array.from({ length: 42 }, (_, i) => ymd(new Date(y, m, 1 - lead + i)));
+  return (
+    <View style={[s.grid, { width: width || '33.333%' }]}>
+      {cells.map((d) => {
+        const inMonth = parse(d).getMonth() === m;
+        const isSel = d === sel && inMonth;
+        const isToday = d === now;
+        const has = !!byDate[d];
+        const lg = !!logs[d];
+        return (
+          <Pressable key={d} style={s.cell} onPress={() => openDay(d)} accessibilityLabel={`${fmtShort(d)}${has ? ', 일정 있음' : ''}${lg ? ', 기록 있음' : ''}`}>
+            <View style={[s.num, isSel && { backgroundColor: c.btn }, isToday && { backgroundColor: c.red }]}>
+              <Text style={[s.numText, !inMonth && { color: c.muted, opacity: 0.5 }, (isSel || isToday) && { color: isToday ? '#fff' : c.btnInk, fontWeight: '700' }]}>
+                {parse(d).getDate()}
+              </Text>
+            </View>
+            <View style={s.dots}>
+              {has && <View style={[s.dot, { backgroundColor: c.blue }]} />}
+              {lg && <View style={[s.dot, { backgroundColor: c.muted }]} />}
+            </View>
+          </Pressable>
+        );
+      })}
+    </View>
   );
 }
 
