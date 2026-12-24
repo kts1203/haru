@@ -48,6 +48,8 @@ jobs:
           WS=$(ls -d ios/*.xcworkspace | head -1)
           SCHEME=$(basename "$WS" .xcworkspace)
           echo "workspace=$WS scheme=$SCHEME"
+          echo "::notice::$(xcodebuild -version | tr '\n' ' ') | SDKs: $(xcodebuild -showsdks | grep -o 'iphoneos[0-9.]*' | tr '\n' ' ')"
+          set +e
           xcodebuild \
             -workspace "$WS" \
             -scheme "$SCHEME" \
@@ -58,8 +60,17 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build | tail -n 80
-          test "${PIPESTATUS[0]}" -eq 0
+            build > build.log 2>&1
+          CODE=$?
+          tail -n 80 build.log
+          if [ "$CODE" -ne 0 ]; then
+            # Surface the error lines as annotations: they show on the run's
+            # summary page without signing in.
+            grep -E 'error:|error |not installed|requires|Command .* failed' build.log \
+              | grep -v '^\s*$' | head -n 15 \
+              | while IFS= read -r l; do echo "::error::${l:0:900}"; done
+            exit "$CODE"
+          fi
 
       - name: Package Haru.ipa
         run: |
