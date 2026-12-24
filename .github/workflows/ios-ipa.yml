@@ -10,7 +10,9 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # A fixed image label instead of macos-latest: the first run on
+    # macos-latest was never picked up by a hosted runner.
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
