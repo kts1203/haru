@@ -1,3 +1,4 @@
+# Retrigger: 2026-12-24
 # Builds an UNSIGNED iPhone app file (Haru.ipa) on GitHub's free macOS runner.
 # Sign and install it from Windows with Sideloadly and a free Apple ID.
 # Run it from the repository's Actions tab ("Run workflow"), or by pushing to main.
