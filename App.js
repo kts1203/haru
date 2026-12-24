@@ -22,7 +22,7 @@ import { StatusBar } from 'expo-status-bar';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { WD, addDays, fmtShort, parse, parseTime, timeRange, today, ymd } from './src/date';
+import { WD, addDays, dateSpan, daysBetween, fmtDay, fmtShort, lastDay, parse, parseTime, timeRange, today, ymd } from './src/date';
 import { DEFAULT_SETTINGS, getApiKey, loadAll, saveEvents, saveLogs, saveSettings, setApiKey } from './src/storage';
 import * as N from './src/notify';
 import { ask, errorText, tagLog } from './src/ai';
@@ -146,7 +146,11 @@ function Main() {
 
   const byDate = useMemo(() => {
     const g = {};
-    for (const e of events) (g[e.date] ??= []).push(e);
+    // A multi-day event shows on every day it covers.
+    for (const e of events) {
+      const end = lastDay(e);
+      for (let d = e.date, i = 0; d <= end && i < 62; d = addDays(d, 1), i++) (g[d] ??= []).push(e);
+    }
     for (const k in g) g[k].sort((a, b) => (a.time || '24').localeCompare(b.time || '24'));
     return g;
   }, [events]);
@@ -218,19 +222,40 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
   // A saved day opens read-only, with an edit button; an empty day opens ready to write.
   useEffect(() => { setEditing(!logs[sel]); }, [sel]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Swipe the calendar sideways to change month.
-  const swipe = useMemo(
-    () =>
-      PanResponder.create({
-        onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 14 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
-        onPanResponderRelease: (_, g) => {
-          if (Math.abs(g.dx) < 50) return;
-          const step = g.dx < 0 ? 1 : -1;
-          setMonth((p) => new Date(p.getFullYear(), p.getMonth() + step, 1));
-        },
-      }),
-    [setMonth]
+  // Swipe the calendar sideways to change month: the grid follows the finger,
+  // slides out, and the next month slides in. While a sideways drag is on, the
+  // page stops scrolling up and down so the two don't fight.
+  const [scrollOn, setScrollOn] = useState(true);
+  const calX = useRef(new Animated.Value(0)).current;
+  const calW = useRef(360);
+  const slideMonth = useCallback(
+    (dir, from = 0) => {
+      const w = calW.current;
+      calX.setValue(from);
+      Animated.timing(calX, { toValue: -dir * w, duration: 150, useNativeDriver: true }).start(() => {
+        setMonth((p) => new Date(p.getFullYear(), p.getMonth() + dir, 1));
+        calX.setValue(dir * w);
+        requestAnimationFrame(() => Animated.timing(calX, { toValue: 0, duration: 200, useNativeDriver: true }).start());
+      });
+    },
+    [calX, setMonth]
   );
+  const swipe = useMemo(() => {
+    const settle = () => { setScrollOn(true); Animated.spring(calX, { toValue: 0, useNativeDriver: true }).start(); };
+    return PanResponder.create({
+      onMoveShouldSetPanResponderCapture: (_, g) => Math.abs(g.dx) > 8 && Math.abs(g.dx) > Math.abs(g.dy),
+      onPanResponderGrant: () => setScrollOn(false),
+      onPanResponderMove: (_, g) => calX.setValue(g.dx),
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderRelease: (_, g) => {
+        if (Math.abs(g.dx) > calW.current * 0.2 || Math.abs(g.vx) > 0.4) {
+          setScrollOn(true);
+          slideMonth(g.dx < 0 ? 1 : -1, g.dx);
+        } else settle();
+      },
+      onPanResponderTerminate: settle,
+    });
+  }, [calX, slideMonth]);
 
   const future = sel > now;
   const people = [
@@ -250,11 +275,11 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
   const cells = Array.from({ length: weeks * 7 }, (_, i) => ymd(new Date(y, m, 1 - first + i)));
 
   const tomorrow = addDays(now, 1);
-  const tmrEvents = byDate[tomorrow] || [];
+  const tmrEvents = events.filter((e) => e.date === tomorrow);
   const needLog = !logs[now] && settings.dailyOn && hhmm() >= settings.dailyTime;
 
   const upcoming = events
-    .filter((e) => e.date >= now && e.date <= addDays(now, 14))
+    .filter((e) => lastDay(e) >= now && e.date <= addDays(now, 14))
     .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')))
     .slice(0, 6);
 
@@ -306,13 +331,13 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
 
   return (
     <KeyboardAvoidingView style={s.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
+      <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled" scrollEnabled={scrollOn}>
         <View style={s.ph}>
           <Text style={s.h1}>{`${y}년 ${m + 1}월`}</Text>
           <View style={s.row}>
-            <IconBtn s={s} c={c} name="chevron-back" label="이전 달" onPress={() => setMonth(new Date(y, m - 1, 1))} />
+            <IconBtn s={s} c={c} name="chevron-back" label="이전 달" onPress={() => slideMonth(-1)} />
             <Pressable style={s.pill} onPress={() => openDay(today())}><Text style={s.pillText}>오늘</Text></Pressable>
-            <IconBtn s={s} c={c} name="chevron-forward" label="다음 달" onPress={() => setMonth(new Date(y, m + 1, 1))} />
+            <IconBtn s={s} c={c} name="chevron-forward" label="다음 달" onPress={() => slideMonth(1)} />
           </View>
         </View>
 
@@ -329,7 +354,8 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
             onPress={() => { openDay(now); setTimeout(() => logRef.current?.focus(), 200); }} />
         )}
 
-        <View {...swipe.panHandlers}>
+        <View style={{ overflow: 'hidden' }} onLayout={(e) => { calW.current = e.nativeEvent.layout.width; }} {...swipe.panHandlers}>
+          <Animated.View style={{ transform: [{ translateX: calX }] }}>
           <View style={s.wd}>
             {WD.map((w) => <Text key={w} style={s.wdText}>{w}</Text>)}
           </View>
@@ -355,6 +381,7 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
               );
             })}
           </View>
+          </Animated.View>
         </View>
 
         <Text style={s.h2}>{(sel === now ? '오늘, ' : '') + fmtShort(sel)}</Text>
@@ -369,23 +396,34 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
         {(byDate[sel] || []).length === 0 ? (
           <Text style={[s.muted, s.empty]}>일정이 없어요.</Text>
         ) : (
-          byDate[sel].map((e) => (
+          byDate[sel].map((e) => {
+            // On a multi-day event the start time belongs to the first day and the end time to the last.
+            const multi = lastDay(e) !== e.date;
+            const isFirst = sel === e.date;
+            const isLast = sel === lastDay(e);
+            const top = multi ? (isFirst && e.time) || (isLast && e.endTime ? '~' + e.endTime : '종일') : e.time || '종일';
+            const sub = [
+              multi && `${dateSpan(e)} · ${daysBetween(e.date, sel) + 1}/${daysBetween(e.date, lastDay(e)) + 1}일째`,
+              e.people && '함께 ' + e.people,
+              e.place,
+              e.note,
+            ].filter(Boolean).join(' · ');
+            return (
             <Pressable key={e.id} style={s.item} onPress={() => setSheet(e)}>
               <View style={{ width: 50 }}>
-                <Text style={s.itemTime}>{e.time || '종일'}</Text>
-                {!!e.endTime && <Text style={[s.itemTime, { fontSize: 12 }]}>~{e.endTime}</Text>}
+                <Text style={s.itemTime}>{top}</Text>
+                {!multi && !!e.endTime && <Text style={[s.itemTime, { fontSize: 12 }]}>~{e.endTime}</Text>}
               </View>
               <View style={s.fill}>
                 <Text style={s.body}>{e.title}</Text>
-                {!!(e.people || e.place || e.note) && (
-                  <Text style={s.small}>{[e.people && '함께 ' + e.people, e.place, e.note].filter(Boolean).join(' · ')}</Text>
-                )}
+                {!!sub && <Text style={s.small}>{sub}</Text>}
               </View>
               <Pressable onPress={() => del(e.id)} hitSlop={8} style={s.delBtn}>
                 <Text style={[s.small, armed === e.id && { color: c.red, fontWeight: '600' }]}>{armed === e.id ? '정말 삭제' : '삭제'}</Text>
               </Pressable>
             </Pressable>
-          ))
+            );
+          })
         )}
 
         {!future && (
@@ -472,13 +510,13 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
         ) : (
           upcoming.map((e) => {
             const p = parse(e.date);
-            const lbl = e.date === now ? '오늘' : e.date === tomorrow ? '내일' : `${p.getMonth() + 1}/${p.getDate()} ${WD[p.getDay()]}`;
+            const lbl = e.date < now ? '진행 중' : e.date === now ? '오늘' : e.date === tomorrow ? '내일' : `${p.getMonth() + 1}/${p.getDate()} ${WD[p.getDay()]}`;
             return (
-              <Pressable key={e.id} style={s.item} onPress={() => openDay(e.date)}>
+              <Pressable key={e.id} style={s.item} onPress={() => openDay(e.date < now ? now : e.date)}>
                 <Text style={[s.itemTime, { width: 68 }]}>{lbl}</Text>
                 <View style={s.fill}>
                   <Text style={s.body}>{e.title}</Text>
-                  {!!(e.time || e.people || e.place) && <Text style={s.small}>{[timeRange(e), e.people, e.place].filter(Boolean).join(' · ')}</Text>}
+                  {!!(e.time || e.people || e.place || dateSpan(e)) && <Text style={s.small}>{[dateSpan(e), timeRange(e), e.people, e.place].filter(Boolean).join(' · ')}</Text>}
                 </View>
               </Pressable>
             );
@@ -502,10 +540,10 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
 
 function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
   const insets = useSafeAreaInsets();
-  const blank = { title: '', date, time: '', end: '', people: '', place: '', note: '' };
+  const blank = { title: '', date, endDate: '', time: '', end: '', people: '', place: '', note: '' };
   const [f, setF] = useState(blank);
   const [err, setErr] = useState('');
-  const [pick, setPick] = useState(null); // null | 'start' | 'end'
+  const [pick, setPick] = useState(null); // null | 'date' | 'endDate' | 'start' | 'end'
   // The sheet is absolutely positioned, so KeyboardAvoidingView can't lift it:
   // track the keyboard height ourselves and sit the sheet right on top of it.
   const [kb, setKb] = useState(0);
@@ -545,7 +583,7 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
       drag.setValue(0);
       setPick(null);
       setF({
-        title: ev?.title || '', date: ev?.date || date, time: ev?.time || '', end: ev?.endTime || '',
+        title: ev?.title || '', date: ev?.date || date, endDate: ev?.endDate || '', time: ev?.time || '', end: ev?.endTime || '',
         people: ev?.people || '', place: ev?.place || '', note: ev?.note || '',
       });
       setErr('');
@@ -557,6 +595,7 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
     Keyboard.dismiss();
     if (pick === k) return setPick(null);
     // Opening an empty time fills in a starting value, so what the wheel shows is what gets saved.
+    if (k === 'endDate' && !f.endDate) set('endDate')(addDays(f.date, 1));
     if (k === 'start' && !f.time) set('time')('19:00');
     if (k === 'end' && !f.end) {
       const p = parseTime(f.time) || [19, 0];
@@ -567,13 +606,15 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
 
   const submit = () => {
     if (!f.title.trim()) return setErr('제목을 적어 주세요.');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date) || isNaN(parse(f.date))) return setErr('날짜는 2026-12-25 형식으로 적어 주세요.');
+    const multi = !!f.endDate && f.endDate > f.date;
+    if (multi && daysBetween(f.date, f.endDate) > 60) return setErr('일정은 최대 60일까지 이어서 잡을 수 있어요.');
     if (f.end && !f.time) return setErr('시작 시간을 먼저 정해 주세요.');
-    if (f.end && f.end <= f.time) return setErr('끝나는 시간이 시작 시간보다 늦어야 해요.');
+    if (!multi && f.end && f.end <= f.time) return setErr('끝나는 시간이 시작 시간보다 늦어야 해요.');
     onSave({
       id: ev?.id || newId(),
       title: f.title.trim(),
       date: f.date,
+      endDate: multi ? f.endDate : '',
       time: f.time,
       endTime: f.end,
       people: f.people.trim(),
@@ -598,14 +639,34 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
             contentContainerStyle={{ paddingBottom: 18 + (kb ? 0 : insets.bottom) }}
           >
             <Field s={s} c={c} label="제목" value={f.title} onChangeText={set('title')} placeholder="예: 민지랑 저녁 약속" autoFocus={!ev?.id} />
-            <Field s={s} c={c} label="날짜" value={f.date} onChangeText={set('date')} placeholder="2026-12-25" keyboardType="numbers-and-punctuation" onFocus={() => setPick(null)} />
             <View style={s.row2}>
-              <TimeButton s={s} c={c} label="시작 (선택)" value={f.time} placeholder="종일" active={pick === 'start'}
+              <TimeButton s={s} c={c} label="날짜" value={fmtDay(f.date)} placeholder="" active={pick === 'date'}
+                icon="calendar-outline" onPress={() => openPick('date')} />
+              <TimeButton s={s} c={c} label="며칠까지 (선택)" value={f.endDate ? fmtDay(f.endDate) : ''} placeholder="하루만" active={pick === 'endDate'}
+                icon="calendar-outline" onPress={() => openPick('endDate')} onClear={() => { set('endDate')(''); setPick(null); }} />
+            </View>
+            {(pick === 'date' || pick === 'endDate') && (
+              <Wheel
+                s={s}
+                mode="date"
+                value={pick === 'date' ? f.date : f.endDate}
+                fallback={f.date}
+                min={pick === 'endDate' ? addDays(f.date, 1) : undefined}
+                onChange={(d) =>
+                  pick === 'date'
+                    ? setF((p) => ({ ...p, date: d, endDate: p.endDate && p.endDate <= d ? '' : p.endDate }))
+                    : set('endDate')(d)
+                }
+                onDone={() => setPick(null)}
+              />
+            )}
+            <View style={s.row2}>
+              <TimeButton s={s} c={c} label={f.endDate ? '첫날 시작 (선택)' : '시작 (선택)'} value={f.time} placeholder="종일" active={pick === 'start'}
                 onPress={() => openPick('start')} onClear={() => { setF((p) => ({ ...p, time: '', end: '' })); setPick(null); }} />
-              <TimeButton s={s} c={c} label="종료 (선택)" value={f.end} placeholder="없음" active={pick === 'end'}
+              <TimeButton s={s} c={c} label={f.endDate ? '마지막 날 종료 (선택)' : '종료 (선택)'} value={f.end} placeholder="없음" active={pick === 'end'}
                 onPress={() => openPick('end')} onClear={() => { set('end')(''); setPick(null); }} />
             </View>
-            {pick && (
+            {(pick === 'start' || pick === 'end') && (
               <Wheel
                 s={s}
                 value={pick === 'start' ? f.time : f.end}
@@ -897,7 +958,7 @@ const asDate = (t, fallback) => {
 };
 
 // A tappable time value. Tapping it opens a scroll wheel (see Wheel).
-function TimeButton({ s, c, label, value, placeholder, active, onPress, onClear, compact }) {
+function TimeButton({ s, c, label, value, placeholder, active, onPress, onClear, compact, icon = 'time-outline' }) {
   const box = (
     <Pressable
       style={[compact ? s.timePill : s.input, s.row, { borderWidth: 1, borderColor: 'transparent' }, active && { borderColor: c.blue }]}
@@ -911,7 +972,7 @@ function TimeButton({ s, c, label, value, placeholder, active, onPress, onClear,
           <Ionicons name="close-circle" size={18} color={c.muted} />
         </Pressable>
       ) : (
-        !compact && <Ionicons name="time-outline" size={17} color={c.muted} />
+        !compact && <Ionicons name={icon} size={17} color={c.muted} />
       )}
     </Pressable>
   );
@@ -924,23 +985,24 @@ function TimeButton({ s, c, label, value, placeholder, active, onPress, onClear,
   );
 }
 
-// Scroll-wheel time picker. iOS shows it inline; Android opens its own dialog.
-function Wheel({ s, value, fallback, onChange, onDone }) {
+// Scroll-wheel date or time picker. iOS shows it inline; Android opens its own dialog.
+function Wheel({ s, value, fallback, onChange, onDone, mode = 'time', min }) {
   const dark = useColorScheme() === 'dark';
   const ios = Platform.OS === 'ios';
   return (
     <View style={ios && s.wheel}>
       <DateTimePicker
-        value={asDate(value, fallback)}
-        mode="time"
+        value={mode === 'date' ? parse(value || fallback) : asDate(value, fallback)}
+        mode={mode}
         display="spinner"
         locale="ko-KR"
-        minuteInterval={5}
+        minuteInterval={mode === 'time' ? 5 : undefined}
+        minimumDate={min ? parse(min) : undefined}
         themeVariant={dark ? 'dark' : 'light'}
         onChange={(e, d) => {
           if (!ios) onDone();
           if (e.type === 'dismissed' || !d) return;
-          onChange(hm(d));
+          onChange(mode === 'date' ? ymd(d) : hm(d));
         }}
         style={ios ? { height: 190 } : undefined}
       />
@@ -1000,7 +1062,8 @@ function makeStyles(c) {
     itemTime: { width: 46, fontSize: 13, color: c.muted, fontVariant: ['tabular-nums'] },
     delBtn: { paddingHorizontal: 6, paddingVertical: 4 },
 
-    logInput: { minHeight: 140, backgroundColor: c.side, borderRadius: 10, padding: 14, fontSize: 16, lineHeight: 25, color: c.ink },
+    // No lineHeight here: on iOS a text field's caret is as tall as its line height.
+    logInput: { minHeight: 140, backgroundColor: c.side, borderRadius: 10, padding: 14, paddingTop: 14, fontSize: 16, color: c.ink },
     tags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 12 },
     tag: { fontSize: 12, color: c.ink, borderWidth: 1, borderColor: c.line, backgroundColor: c.side, borderRadius: 99, paddingHorizontal: 10, paddingVertical: 3, overflow: 'hidden' },
     tagP: { backgroundColor: c.tag, color: c.tagInk, borderColor: 'transparent' },

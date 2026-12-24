@@ -1,5 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { fmtLong, timeRange, today } from './date';
+import { fmtLong, lastDay, timeRange, today } from './date';
 
 const MODEL = 'claude-opus-5-5';
 
@@ -37,7 +37,7 @@ export function recordLines(events, logs) {
   for (const e of events) {
     rows.push({
       d: e.date,
-      s: `[${fmtLong(e.date)}${e.time ? ' ' + timeRange(e) : ''} 일정] ${e.title}${e.people ? ` / 함께: ${e.people}` : ''}${
+      s: `[${fmtLong(e.date)}${lastDay(e) !== e.date ? ' ~ ' + fmtLong(e.endDate) : ''}${e.time ? ' ' + timeRange(e) : ''} 일정] ${e.title}${e.people ? ` / 함께: ${e.people}` : ''}${
         e.place ? ` / 장소: ${e.place}` : ''
       }${e.note ? ` / 메모: ${e.note}` : ''}`,
     });
@@ -82,7 +82,7 @@ export async function ask({ apiKey, history, events, logs }) {
 // shown as tags and searched later.
 export async function tagLog({ apiKey, date, text, feel, events }) {
   const ev = events
-    .filter((e) => e.date === date)
+    .filter((e) => e.date <= date && lastDay(e) >= date)
     .map((e) => [timeRange(e), e.title, e.people, e.place].filter(Boolean).join(' '))
     .join('; ');
   const res = await client(apiKey).beta.messages.create({
