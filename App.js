@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   AppState,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -17,9 +19,10 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import DateTimePicker from '@react-native-community/datetimepicker';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { WD, addDays, fmtShort, normTime, parse, parseTime, today, ymd } from './src/date';
+import { WD, addDays, fmtShort, parse, parseTime, timeRange, today, ymd } from './src/date';
 import { DEFAULT_SETTINGS, getApiKey, loadAll, saveEvents, saveLogs, saveSettings, setApiKey } from './src/storage';
 import * as N from './src/notify';
 import { ask, errorText, tagLog } from './src/ai';
@@ -203,12 +206,42 @@ function Main() {
 function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay, now, settings, perm, apiKey, flash, putEvents, putLogs, logRef, goSettings }) {
   const [sheet, setSheet] = useState(null); // null | {} | event
   const [draft, setDraft] = useState('');
+  const [feel, setFeel] = useState('');
   const [dirty, setDirty] = useState(false);
+  const [editing, setEditing] = useState(!logs[sel]);
   const [tagging, setTagging] = useState(false);
   const [armed, setArmed] = useState(null);
 
   const log = logs[sel];
-  useEffect(() => { setDraft(log?.text || ''); setDirty(false); }, [sel, log?.text]);
+  const resetDraft = () => { setDraft(log?.text || ''); setFeel(log?.feel || ''); setDirty(false); };
+  useEffect(resetDraft, [sel, log?.text, log?.feel]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A saved day opens read-only, with an edit button; an empty day opens ready to write.
+  useEffect(() => { setEditing(!logs[sel]); }, [sel]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Swipe the calendar sideways to change month.
+  const swipe = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 14 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
+        onPanResponderRelease: (_, g) => {
+          if (Math.abs(g.dx) < 50) return;
+          const step = g.dx < 0 ? 1 : -1;
+          setMonth((p) => new Date(p.getFullYear(), p.getMonth() + step, 1));
+        },
+      }),
+    [setMonth]
+  );
+
+  const future = sel > now;
+  const people = [
+    ...new Set([
+      ...(byDate[sel] || []).flatMap((e) => (e.people || '').split(/[,，、/]+|\s+및\s+|\s+/)),
+      ...(log?.tags?.people || []),
+    ].map((p) => p.trim().replace(/님$/, '')).filter(Boolean)),
+  ];
+  const feelHint = people.length
+    ? `${people.slice(0, 2).map((p) => p + '님').join(', ')}과 어떤 대화를 나눴나요? 그때 든 생각이나 감정도 좋아요.`
+    : sel === now ? '오늘 든 생각이나 느낀 감정을 적어 보세요.' : '그날 든 생각이나 느낀 감정을 적어 보세요.';
 
   const y = month.getFullYear();
   const m = month.getMonth();
@@ -227,25 +260,30 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
 
   const saveLog = async () => {
     const text = draft.trim();
+    const fl = feel.trim();
     const date = sel;
     setDirty(false);
-    if (!text) {
+    Keyboard.dismiss();
+    if (!text && !fl) {
       if (logs[date]) {
         putLogs((p) => { const n = { ...p }; delete n[date]; return n; });
         flash('기록을 비웠어요');
       }
+      setEditing(true);
       return;
     }
     const prev = logs[date];
-    const keep = prev && prev.text === text ? prev.tags || null : null;
-    putLogs((p) => ({ ...p, [date]: { date, text, tags: keep, updatedAt: Date.now() } }));
+    const same = prev && prev.text === text && (prev.feel || '') === fl;
+    const keep = same ? prev.tags || null : null;
+    putLogs((p) => ({ ...p, [date]: { date, text, feel: fl, tags: keep, updatedAt: Date.now() } }));
+    setEditing(false);
     flash('기록을 저장했어요');
     if (keep || !apiKey) return;
     setTagging(true);
     try {
-      const tags = await tagLog({ apiKey, date, text, events });
+      const tags = await tagLog({ apiKey, date, text, feel: fl, events });
       if (tags) {
-        putLogs((p) => (p[date]?.text === text ? { ...p, [date]: { ...p[date], tags } } : p));
+        putLogs((p) => (p[date]?.text === text && (p[date]?.feel || '') === fl ? { ...p, [date]: { ...p[date], tags } } : p));
         flash('AI가 이 날을 기억했어요');
       }
     } catch (e) {
@@ -291,30 +329,32 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
             onPress={() => { openDay(now); setTimeout(() => logRef.current?.focus(), 200); }} />
         )}
 
-        <View style={s.wd}>
-          {WD.map((w) => <Text key={w} style={s.wdText}>{w}</Text>)}
-        </View>
-        <View style={s.grid}>
-          {cells.map((d) => {
-            const inMonth = parse(d).getMonth() === m;
-            const isSel = d === sel;
-            const isToday = d === now;
-            const has = !!byDate[d];
-            const lg = !!logs[d];
-            return (
-              <Pressable key={d} style={s.cell} onPress={() => openDay(d)} accessibilityLabel={`${fmtShort(d)}${has ? ', 일정 있음' : ''}${lg ? ', 기록 있음' : ''}`}>
-                <View style={[s.num, isSel && { backgroundColor: c.btn }, isToday && { backgroundColor: c.red }]}>
-                  <Text style={[s.numText, !inMonth && { color: c.muted, opacity: 0.5 }, (isSel || isToday) && { color: isToday ? '#fff' : c.btnInk, fontWeight: '700' }]}>
-                    {parse(d).getDate()}
-                  </Text>
-                </View>
-                <View style={s.dots}>
-                  {has && <View style={[s.dot, { backgroundColor: c.blue }]} />}
-                  {lg && <View style={[s.dot, { backgroundColor: c.muted }]} />}
-                </View>
-              </Pressable>
-            );
-          })}
+        <View {...swipe.panHandlers}>
+          <View style={s.wd}>
+            {WD.map((w) => <Text key={w} style={s.wdText}>{w}</Text>)}
+          </View>
+          <View style={s.grid}>
+            {cells.map((d) => {
+              const inMonth = parse(d).getMonth() === m;
+              const isSel = d === sel;
+              const isToday = d === now;
+              const has = !!byDate[d];
+              const lg = !!logs[d];
+              return (
+                <Pressable key={d} style={s.cell} onPress={() => openDay(d)} accessibilityLabel={`${fmtShort(d)}${has ? ', 일정 있음' : ''}${lg ? ', 기록 있음' : ''}`}>
+                  <View style={[s.num, isSel && { backgroundColor: c.btn }, isToday && { backgroundColor: c.red }]}>
+                    <Text style={[s.numText, !inMonth && { color: c.muted, opacity: 0.5 }, (isSel || isToday) && { color: isToday ? '#fff' : c.btnInk, fontWeight: '700' }]}>
+                      {parse(d).getDate()}
+                    </Text>
+                  </View>
+                  <View style={s.dots}>
+                    {has && <View style={[s.dot, { backgroundColor: c.blue }]} />}
+                    {lg && <View style={[s.dot, { backgroundColor: c.muted }]} />}
+                  </View>
+                </Pressable>
+              );
+            })}
+          </View>
         </View>
 
         <Text style={s.h2}>{(sel === now ? '오늘, ' : '') + fmtShort(sel)}</Text>
@@ -331,7 +371,10 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
         ) : (
           byDate[sel].map((e) => (
             <Pressable key={e.id} style={s.item} onPress={() => setSheet(e)}>
-              <Text style={s.itemTime}>{e.time || '종일'}</Text>
+              <View style={{ width: 50 }}>
+                <Text style={s.itemTime}>{e.time || '종일'}</Text>
+                {!!e.endTime && <Text style={[s.itemTime, { fontSize: 12 }]}>~{e.endTime}</Text>}
+              </View>
               <View style={s.fill}>
                 <Text style={s.body}>{e.title}</Text>
                 {!!(e.people || e.place || e.note) && (
@@ -345,33 +388,83 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
           ))
         )}
 
-        <View style={[s.sh, { marginTop: 22 }]}>
-          <Text style={s.label}>{sel === now ? '오늘 한 일' : '이 날 한 일'}</Text>
-        </View>
-        <TextInput
-          ref={logRef}
-          style={s.logInput}
-          multiline
-          value={draft}
-          onChangeText={(t) => { setDraft(t); setDirty(true); }}
-          placeholder="누구를 만났고, 어디에 갔고, 무엇을 했는지 편하게 적어 보세요."
-          placeholderTextColor={c.muted}
-          textAlignVertical="top"
-        />
-        <View style={[s.row, s.between, { marginTop: 8 }]}>
-          <Text style={s.small}>
-            {tagging ? 'AI가 읽고 기억하는 중…' : log ? `${new Date(log.updatedAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' })}에 저장됨` : dirty ? '저장 안 됨' : ''}
-          </Text>
-          <Pressable style={s.btn} onPress={saveLog}><Text style={s.btnText}>기록 저장</Text></Pressable>
-        </View>
-        {log?.tags && (
-          <View style={s.tags}>
-            {log.tags.people.map((t) => <Text key={'p' + t} style={[s.tag, s.tagP]}>{t}</Text>)}
-            {[...log.tags.places, ...log.tags.activities].map((t, i) => <Text key={'o' + i} style={s.tag}>{t}</Text>)}
-          </View>
+        {!future && (
+          <>
+            <View style={s.hr} />
+            <View style={s.sh}>
+              <Text style={s.label}>{sel === now ? '오늘 한 일' : '이 날 한 일'}</Text>
+            </View>
+            {editing ? (
+              <TextInput
+                ref={logRef}
+                style={s.logInput}
+                multiline
+                value={draft}
+                onChangeText={(t) => { setDraft(t); setDirty(true); }}
+                placeholder="누구를 만났고, 어디에 갔고, 무엇을 했는지 편하게 적어 보세요."
+                placeholderTextColor={c.muted}
+                textAlignVertical="top"
+              />
+            ) : (
+              <Text style={[s.logText, !log?.text && { color: c.muted }]}>{log?.text || '적지 않았어요.'}</Text>
+            )}
+
+            <View style={s.hr} />
+            <View style={s.sh}>
+              <Text style={s.label}>{sel === now ? '오늘의 생각·감정' : '그날의 생각·감정'}</Text>
+            </View>
+            {editing ? (
+              <>
+                {people.length > 0 && <Text style={[s.small, { marginBottom: 6 }]}>{feelHint}</Text>}
+                <TextInput
+                  style={[s.logInput, { minHeight: 100 }]}
+                  multiline
+                  value={feel}
+                  onChangeText={(t) => { setFeel(t); setDirty(true); }}
+                  placeholder={people.length ? '나눈 대화, 든 생각, 느낀 감정…' : feelHint}
+                  placeholderTextColor={c.muted}
+                  textAlignVertical="top"
+                />
+              </>
+            ) : (
+              <Text style={[s.logText, !log?.feel && { color: c.muted }]}>{log?.feel || '적지 않았어요.'}</Text>
+            )}
+
+            <View style={[s.row, s.between, { marginTop: 10 }]}>
+              <Text style={[s.small, s.fill]}>
+                {tagging
+                  ? 'AI가 읽고 기억하는 중…'
+                  : editing
+                    ? dirty ? '저장 안 됨' : ''
+                    : log ? `✓ ${new Date(log.updatedAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' })}에 저장됨` : ''}
+              </Text>
+              {editing ? (
+                <View style={[s.row, { gap: 8 }]}>
+                  {!!log && (
+                    <Pressable style={s.ghost} onPress={() => { resetDraft(); setEditing(false); Keyboard.dismiss(); }}>
+                      <Text style={s.body}>취소</Text>
+                    </Pressable>
+                  )}
+                  <Pressable style={s.btn} onPress={saveLog}><Text style={s.btnText}>기록 저장</Text></Pressable>
+                </View>
+              ) : (
+                <Pressable style={[s.ghostLine, s.row, { gap: 4 }]} onPress={() => setEditing(true)}>
+                  <Ionicons name="create-outline" size={16} color={c.ink} />
+                  <Text style={s.body}>수정</Text>
+                </Pressable>
+              )}
+            </View>
+            {log?.tags && !editing && (
+              <View style={s.tags}>
+                {log.tags.people.map((t) => <Text key={'p' + t} style={[s.tag, s.tagP]}>{t}</Text>)}
+                {[...log.tags.places, ...log.tags.activities].map((t, i) => <Text key={'o' + i} style={s.tag}>{t}</Text>)}
+              </View>
+            )}
+          </>
         )}
 
-        <View style={[s.sh, { marginTop: 26 }]}>
+        <View style={s.hr} />
+        <View style={s.sh}>
           <Text style={s.label}>다가오는 일정</Text>
         </View>
         {upcoming.length === 0 ? (
@@ -385,7 +478,7 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
                 <Text style={[s.itemTime, { width: 68 }]}>{lbl}</Text>
                 <View style={s.fill}>
                   <Text style={s.body}>{e.title}</Text>
-                  {!!(e.time || e.people || e.place) && <Text style={s.small}>{[e.time, e.people, e.place].filter(Boolean).join(' · ')}</Text>}
+                  {!!(e.time || e.people || e.place) && <Text style={s.small}>{[timeRange(e), e.people, e.place].filter(Boolean).join(' · ')}</Text>}
                 </View>
               </Pressable>
             );
@@ -409,8 +502,10 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
 
 function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
   const insets = useSafeAreaInsets();
-  const [f, setF] = useState({ title: '', date, time: '', people: '', place: '', note: '' });
+  const blank = { title: '', date, time: '', end: '', people: '', place: '', note: '' };
+  const [f, setF] = useState(blank);
   const [err, setErr] = useState('');
+  const [pick, setPick] = useState(null); // null | 'start' | 'end'
   // The sheet is absolutely positioned, so KeyboardAvoidingView can't lift it:
   // track the keyboard height ourselves and sit the sheet right on top of it.
   const [kb, setKb] = useState(0);
@@ -421,23 +516,66 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
     const hide = Keyboard.addListener(ios ? 'keyboardWillHide' : 'keyboardDidHide', () => setKb(0));
     return () => { show.remove(); hide.remove(); };
   }, []);
+
+  // Drag the top bar down (or tap it) to put the sheet away.
+  const drag = useRef(new Animated.Value(0)).current;
+  const closeRef = useRef(onClose);
+  closeRef.current = () => { Keyboard.dismiss(); onClose(); };
+  const pan = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 4,
+        onPanResponderMove: (_, g) => drag.setValue(Math.max(0, g.dy)),
+        onPanResponderRelease: (_, g) => {
+          const tap = Math.abs(g.dy) < 6 && Math.abs(g.dx) < 6;
+          if (tap || g.dy > 80 || g.vy > 0.8) {
+            Animated.timing(drag, { toValue: 700, duration: 180, useNativeDriver: true }).start(() => closeRef.current());
+          } else {
+            Animated.spring(drag, { toValue: 0, useNativeDriver: true }).start();
+          }
+        },
+        onPanResponderTerminate: () => Animated.spring(drag, { toValue: 0, useNativeDriver: true }).start(),
+      }),
+    [drag]
+  );
+
   useEffect(() => {
     if (open) {
-      setF({ title: ev?.title || '', date: ev?.date || date, time: ev?.time || '', people: ev?.people || '', place: ev?.place || '', note: ev?.note || '' });
+      drag.setValue(0);
+      setPick(null);
+      setF({
+        title: ev?.title || '', date: ev?.date || date, time: ev?.time || '', end: ev?.endTime || '',
+        people: ev?.people || '', place: ev?.place || '', note: ev?.note || '',
+      });
       setErr('');
     }
-  }, [open, ev, date]);
+  }, [open, ev, date, drag]);
   const set = (k) => (v) => setF((p) => ({ ...p, [k]: v }));
+
+  const openPick = (k) => {
+    Keyboard.dismiss();
+    if (pick === k) return setPick(null);
+    // Opening an empty time fills in a starting value, so what the wheel shows is what gets saved.
+    if (k === 'start' && !f.time) set('time')('19:00');
+    if (k === 'end' && !f.end) {
+      const p = parseTime(f.time) || [19, 0];
+      set('end')(`${String(Math.min(p[0] + 1, 23)).padStart(2, '0')}:${String(p[1]).padStart(2, '0')}`);
+    }
+    setPick(k);
+  };
 
   const submit = () => {
     if (!f.title.trim()) return setErr('제목을 적어 주세요.');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date) || isNaN(parse(f.date))) return setErr('날짜는 2026-12-25 형식으로 적어 주세요.');
-    if (f.time && !parseTime(f.time)) return setErr('시간은 19:30 형식으로 적어 주세요.');
+    if (f.end && !f.time) return setErr('시작 시간을 먼저 정해 주세요.');
+    if (f.end && f.end <= f.time) return setErr('끝나는 시간이 시작 시간보다 늦어야 해요.');
     onSave({
       id: ev?.id || newId(),
       title: f.title.trim(),
       date: f.date,
-      time: normTime(f.time),
+      time: f.time,
+      endTime: f.end,
       people: f.people.trim(),
       place: f.place.trim(),
       note: f.note.trim(),
@@ -446,34 +584,48 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
   };
 
   return (
-    <Modal visible={open} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={open} transparent animationType="slide" onRequestClose={() => closeRef.current()}>
       <View style={s.fill}>
-        <Pressable style={s.scrim} onPress={onClose} />
-        <View style={[s.sheet, { bottom: kb, maxHeight: screenH - kb - insets.top - 12 }]}>
+        <Pressable style={s.scrim} onPress={() => closeRef.current()} />
+        <Animated.View style={[s.sheet, { bottom: kb, maxHeight: screenH - kb - insets.top - 12, transform: [{ translateY: drag }] }]}>
+          <View {...pan.panHandlers} style={s.sheetTop} accessibilityRole="button" accessibilityLabel="닫기">
+            <View style={s.grab} />
+            <Text style={[s.h2, { marginTop: 0, marginBottom: 0 }]}>{ev?.id ? '일정 수정' : '새 일정'}</Text>
+          </View>
           <ScrollView
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
             contentContainerStyle={{ paddingBottom: 18 + (kb ? 0 : insets.bottom) }}
           >
-          <View style={s.grab} />
-          <Text style={[s.h2, { marginTop: 0 }]}>{ev?.id ? '일정 수정' : '새 일정'}</Text>
-          <Field s={s} c={c} label="제목" value={f.title} onChangeText={set('title')} placeholder="예: 민지랑 저녁 약속" autoFocus />
-          <View style={s.row2}>
-            <Field s={s} c={c} label="날짜" value={f.date} onChangeText={set('date')} placeholder="2026-12-25" keyboardType="numbers-and-punctuation" />
-            <Field s={s} c={c} label="시간 (선택)" value={f.time} onChangeText={set('time')} placeholder="19:00" keyboardType="numbers-and-punctuation" />
-          </View>
-          <View style={s.row2}>
-            <Field s={s} c={c} label="함께하는 사람" value={f.people} onChangeText={set('people')} placeholder="민지, 준호" />
-            <Field s={s} c={c} label="장소" value={f.place} onChangeText={set('place')} placeholder="성수동" />
-          </View>
-          <Field s={s} c={c} label="메모" value={f.note} onChangeText={set('note')} placeholder="선택" />
-          {!!err && <Text style={[s.small, { color: c.red, marginTop: 6 }]}>{err}</Text>}
-          <View style={[s.row, { justifyContent: 'flex-end', gap: 8, marginTop: 14 }]}>
-            <Pressable style={s.ghost} onPress={onClose}><Text style={s.body}>취소</Text></Pressable>
-            <Pressable style={s.btn} onPress={submit}><Text style={s.btnText}>{ev?.id ? '저장' : '추가'}</Text></Pressable>
-          </View>
+            <Field s={s} c={c} label="제목" value={f.title} onChangeText={set('title')} placeholder="예: 민지랑 저녁 약속" autoFocus={!ev?.id} />
+            <Field s={s} c={c} label="날짜" value={f.date} onChangeText={set('date')} placeholder="2026-12-25" keyboardType="numbers-and-punctuation" onFocus={() => setPick(null)} />
+            <View style={s.row2}>
+              <TimeButton s={s} c={c} label="시작 (선택)" value={f.time} placeholder="종일" active={pick === 'start'}
+                onPress={() => openPick('start')} onClear={() => { setF((p) => ({ ...p, time: '', end: '' })); setPick(null); }} />
+              <TimeButton s={s} c={c} label="종료 (선택)" value={f.end} placeholder="없음" active={pick === 'end'}
+                onPress={() => openPick('end')} onClear={() => { set('end')(''); setPick(null); }} />
+            </View>
+            {pick && (
+              <Wheel
+                s={s}
+                value={pick === 'start' ? f.time : f.end}
+                fallback="19:00"
+                onChange={pick === 'start' ? set('time') : set('end')}
+                onDone={() => setPick(null)}
+              />
+            )}
+            <View style={s.row2}>
+              <Field s={s} c={c} label="함께하는 사람" value={f.people} onChangeText={set('people')} placeholder="민지, 준호" onFocus={() => setPick(null)} />
+              <Field s={s} c={c} label="장소" value={f.place} onChangeText={set('place')} placeholder="성수동" onFocus={() => setPick(null)} />
+            </View>
+            <Field s={s} c={c} label="메모" value={f.note} onChangeText={set('note')} placeholder="선택" onFocus={() => setPick(null)} />
+            {!!err && <Text style={[s.small, { color: c.red, marginTop: 6 }]}>{err}</Text>}
+            <View style={[s.row, { justifyContent: 'flex-end', gap: 8, marginTop: 14 }]}>
+              <Pressable style={s.ghost} onPress={() => closeRef.current()}><Text style={s.body}>취소</Text></Pressable>
+              <Pressable style={s.btn} onPress={submit}><Text style={s.btnText}>{ev?.id ? '저장' : '추가'}</Text></Pressable>
+            </View>
           </ScrollView>
-        </View>
+        </Animated.View>
       </View>
     </Modal>
   );
@@ -587,17 +739,16 @@ function ChatTab({ s, c, events, logs, apiKey, goSettings }) {
 /* ------------------------------------------------------------------ */
 
 function SettingsTab({ s, c, settings, putSettings, perm, setPerm, apiKey, setKey, flash, events, logs }) {
-  const [daily, setDaily] = useState(settings.dailyTime);
-  const [remind, setRemind] = useState(settings.remindTime);
+  const [pick, setPick] = useState(null); // null | 'dailyTime' | 'remindTime'
   const [keyDraft, setKeyDraft] = useState('');
   const [count, setCount] = useState(null);
-
-  const commitTime = (k, v, reset) => {
-    const t = normTime(v);
-    if (!t) { reset(settings[k]); flash('시간은 21:00 형식으로 적어 주세요'); return; }
-    reset(t);
-    if (t !== settings[k]) { putSettings({ [k]: t }); flash('설정을 저장했어요'); }
-  };
+  const togglePick = (k) => setPick((p) => (p === k ? null : k));
+  const wheelFor = (k) =>
+    pick === k && (
+      <View style={{ paddingHorizontal: 14, paddingBottom: 8 }}>
+        <Wheel s={s} value={settings[k]} fallback="21:00" onChange={(t) => putSettings({ [k]: t })} onDone={() => setPick(null)} />
+      </View>
+    );
 
   const enable = async () => {
     const p = await N.askPermission().catch(() => 'denied');
@@ -621,17 +772,19 @@ function SettingsTab({ s, c, settings, putSettings, perm, setPerm, apiKey, setKe
               <Text style={s.setTitle}>매일 하루 기록 알림</Text>
               <Text style={s.small}>이 시간에 "오늘 뭐 했어요?" 하고 물어봐요. 이미 적었으면 건너뛰어요.</Text>
             </View>
-            <TextInput style={s.time} value={daily} onChangeText={setDaily} onEndEditing={() => commitTime('dailyTime', daily, setDaily)} onBlur={() => commitTime('dailyTime', daily, setDaily)} keyboardType="numbers-and-punctuation" maxLength={5} />
+            <TimeButton s={s} c={c} compact label="기록 알림 시간" value={settings.dailyTime} active={pick === 'dailyTime'} onPress={() => togglePick('dailyTime')} />
             <Switch value={settings.dailyOn} onValueChange={(v) => putSettings({ dailyOn: v })} />
           </View>
+          {wheelFor('dailyTime')}
           <View style={[s.setItem, s.topLine]}>
             <View style={s.fill}>
               <Text style={s.setTitle}>하루 전 일정 리마인드</Text>
               <Text style={s.small}>내일 일정이 있으면 오늘 이 시간에 알려 드려요.</Text>
             </View>
-            <TextInput style={s.time} value={remind} onChangeText={setRemind} onEndEditing={() => commitTime('remindTime', remind, setRemind)} onBlur={() => commitTime('remindTime', remind, setRemind)} keyboardType="numbers-and-punctuation" maxLength={5} />
+            <TimeButton s={s} c={c} compact label="리마인드 시간" value={settings.remindTime} active={pick === 'remindTime'} onPress={() => togglePick('remindTime')} />
             <Switch value={settings.remindOn} onValueChange={(v) => putSettings({ remindOn: v })} />
           </View>
+          {wheelFor('remindTime')}
           <View style={[s.setItem, s.topLine]}>
             <View style={s.fill}>
               <Text style={s.setTitle}>휴대폰 알림</Text>
@@ -735,6 +888,71 @@ function Callout({ s, c, icon, bold, text, action, onPress, warm }) {
   );
 }
 
+const hm = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+const asDate = (t, fallback) => {
+  const p = parseTime(t) || parseTime(fallback) || [9, 0];
+  const d = new Date();
+  d.setHours(p[0], p[1], 0, 0);
+  return d;
+};
+
+// A tappable time value. Tapping it opens a scroll wheel (see Wheel).
+function TimeButton({ s, c, label, value, placeholder, active, onPress, onClear, compact }) {
+  const box = (
+    <Pressable
+      style={[compact ? s.timePill : s.input, s.row, { borderWidth: 1, borderColor: 'transparent' }, active && { borderColor: c.blue }]}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={`${label || '시간'} ${value || placeholder}`}
+    >
+      <Text style={[s.timeText, !value && { color: c.muted }, s.fill]}>{value || placeholder}</Text>
+      {!!value && onClear ? (
+        <Pressable onPress={onClear} hitSlop={10} accessibilityLabel="시간 지우기">
+          <Ionicons name="close-circle" size={18} color={c.muted} />
+        </Pressable>
+      ) : (
+        !compact && <Ionicons name="time-outline" size={17} color={c.muted} />
+      )}
+    </Pressable>
+  );
+  if (compact) return box;
+  return (
+    <View style={[s.fill, { marginTop: 10 }]}>
+      <Text style={s.fieldLabel}>{label}</Text>
+      {box}
+    </View>
+  );
+}
+
+// Scroll-wheel time picker. iOS shows it inline; Android opens its own dialog.
+function Wheel({ s, value, fallback, onChange, onDone }) {
+  const dark = useColorScheme() === 'dark';
+  const ios = Platform.OS === 'ios';
+  return (
+    <View style={ios && s.wheel}>
+      <DateTimePicker
+        value={asDate(value, fallback)}
+        mode="time"
+        display="spinner"
+        locale="ko-KR"
+        minuteInterval={5}
+        themeVariant={dark ? 'dark' : 'light'}
+        onChange={(e, d) => {
+          if (!ios) onDone();
+          if (e.type === 'dismissed' || !d) return;
+          onChange(hm(d));
+        }}
+        style={ios ? { height: 190 } : undefined}
+      />
+      {ios && (
+        <Pressable style={[s.ghostLine, { alignSelf: 'flex-end', marginTop: 2 }]} onPress={onDone}>
+          <Text style={s.body}>완료</Text>
+        </Pressable>
+      )}
+    </View>
+  );
+}
+
 function Field({ s, c, label, ...props }) {
   return (
     <View style={[s.fill, { marginTop: 10 }]}>
@@ -794,7 +1012,13 @@ function makeStyles(c) {
 
     scrim: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(15,15,15,0.35)' },
     sheet: { position: 'absolute', left: 0, right: 0, bottom: 0, backgroundColor: c.bg, borderTopLeftRadius: 16, borderTopRightRadius: 16, paddingHorizontal: 18, paddingTop: 10 },
-    grab: { width: 36, height: 4, borderRadius: 2, backgroundColor: c.line, alignSelf: 'center', marginBottom: 14 },
+    grab: { width: 40, height: 5, borderRadius: 3, backgroundColor: c.line, alignSelf: 'center', marginBottom: 12 },
+    sheetTop: { paddingTop: 2, paddingBottom: 6 },
+    timePill: { backgroundColor: c.side, borderRadius: 8, paddingHorizontal: 12, height: 36, minWidth: 74, gap: 6, borderWidth: 1, borderColor: 'transparent' },
+    timeText: { fontSize: 16, color: c.ink, fontVariant: ['tabular-nums'] },
+    wheel: { marginTop: 8, paddingBottom: 4 },
+    hr: { height: StyleSheet.hairlineWidth, backgroundColor: c.line, marginTop: 18, marginBottom: 14 },
+    logText: { fontSize: 16, lineHeight: 25, color: c.ink, paddingVertical: 2 },
     fieldLabel: { fontSize: 13, color: c.muted, marginBottom: 4 },
     input: { backgroundColor: c.side, borderRadius: 8, paddingHorizontal: 12, height: 44, fontSize: 16, color: c.ink },
 

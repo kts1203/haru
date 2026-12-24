@@ -41,3 +41,6 @@ export const normTime = (t) => {
   const p = parseTime(t);
   return p ? `${pad(p[0])}:${pad(p[1])}` : '';
 };
+
+// An event's time as "19:00" or "19:00~21:00"; '' for all-day events.
+export const timeRange = (e) => (e.time ? e.time + (e.endTime ? '~' + e.endTime : '') : '');

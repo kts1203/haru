@@ -1,5 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { fmtLong, today } from './date';
+import { fmtLong, timeRange, today } from './date';
 
 const MODEL = 'claude-opus-5-5';
 
@@ -29,7 +29,7 @@ export function recordLines(events, logs) {
     const t = l.tags;
     rows.push({
       d: l.date,
-      s: `[${fmtLong(l.date)} 하루 기록] ${l.text}${
+      s: `[${fmtLong(l.date)} 하루 기록] ${l.text || '-'}${l.feel ? ` / 생각·감정: ${l.feel}` : ''}${
         t ? ` (사람: ${(t.people || []).join(', ') || '-'} / 장소: ${(t.places || []).join(', ') || '-'})` : ''
       }`,
     });
@@ -37,7 +37,7 @@ export function recordLines(events, logs) {
   for (const e of events) {
     rows.push({
       d: e.date,
-      s: `[${fmtLong(e.date)}${e.time ? ' ' + e.time : ''} 일정] ${e.title}${e.people ? ` / 함께: ${e.people}` : ''}${
+      s: `[${fmtLong(e.date)}${e.time ? ' ' + timeRange(e) : ''} 일정] ${e.title}${e.people ? ` / 함께: ${e.people}` : ''}${
         e.place ? ` / 장소: ${e.place}` : ''
       }${e.note ? ` / 메모: ${e.note}` : ''}`,
     });
@@ -80,10 +80,10 @@ export async function ask({ apiKey, history, events, logs }) {
 
 // Pulls people, places and activities out of a day's log so they can be
 // shown as tags and searched later.
-export async function tagLog({ apiKey, date, text, events }) {
+export async function tagLog({ apiKey, date, text, feel, events }) {
   const ev = events
     .filter((e) => e.date === date)
-    .map((e) => [e.time, e.title, e.people, e.place].filter(Boolean).join(' '))
+    .map((e) => [timeRange(e), e.title, e.people, e.place].filter(Boolean).join(' '))
     .join('; ');
   const res = await client(apiKey).beta.messages.create({
     ...base,
@@ -94,7 +94,9 @@ export async function tagLog({ apiKey, date, text, events }) {
         role: 'user',
         content:
           `다음은 사용자가 ${fmtLong(date)}에 쓴 하루 기록이다. 나중에 검색할 수 있도록 정리해라.\n` +
-          `그날 캘린더 일정: ${ev || '없음'}\n기록:\n"""${text}"""\n\n` +
+          `그날 캘린더 일정: ${ev || '없음'}\n한 일:\n"""${text || '-'}"""\n` +
+          (feel ? `생각·감정:\n"""${feel}"""\n` : '') +
+          '\n' +
           'JSON 하나만 답하라, 다른 말은 쓰지 말 것: {"people":[만난 사람 이름들],"places":[간 장소들],' +
           '"activities":[한 일, 각 2~6단어],"summary":"한 문장 요약(40자 이내)"}. 기록에 없는 내용은 지어내지 말 것.',
       },

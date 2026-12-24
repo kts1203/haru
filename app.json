@@ -10,7 +10,7 @@
       "supportsTablet": true,
       "bundleIdentifier": "com.haru.diary",
       "infoPlist": {
-        "CFBundleDisplayName": "하루 비서"
+        "CFBundleDisplayName": "하루"
       }
     },
     "android": {
@@ -27,7 +27,8 @@
     },
     "plugins": [
       "expo-secure-store",
-      "expo-notifications"
+      "expo-notifications",
+      "@react-native-community/datetimepicker"
     ]
   }
 }
