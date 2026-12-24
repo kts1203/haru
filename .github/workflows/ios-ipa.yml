@@ -1,4 +1,3 @@
-# Retrigger: 2026-12-24
 # Builds an UNSIGNED iPhone app file (Haru.ipa) on GitHub's free macOS runner.
 # Sign and install it from Windows with Sideloadly and a free Apple ID.
 # Run it from the repository's Actions tab ("Run workflow"), or by pushing to main.
@@ -11,9 +10,10 @@ on:
 
 jobs:
   build:
-    # macos-26 (Xcode 27) and macos-latest never got a runner; macos-15 does.
-    runs-on: macos-15
-    timeout-minutes: 60
+    # The arm64 macOS runners (macos-15, macos-26, macos-latest) often go
+    # unassigned for lack of capacity, so use the separate Intel pool.
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
