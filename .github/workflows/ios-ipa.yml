@@ -28,6 +28,16 @@ jobs:
       - name: Install packages
         run: npm ci
 
+      # Expo SDK 58 expects Xcode 27. Xcode 26's compiler rejects one capture in
+      # expo-modules-jsi ("sending 'slot' risks causing data races"). Wrap it in the
+      # library's own UncheckedSendable helper, as its comments recommend.
+      - name: Patch expo-modules-jsi for Xcode 26
+        run: |
+          F=node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/Values/JavaScriptObject.swift
+          perl -0pi -e 's/nonisolated\(unsafe\) let slot = buffer\.baseAddress!/let slot = buffer.baseAddress!\n    let sendableSlot = UncheckedSendable(slot)/; s/try encode\(JavaScriptValue\.Slot\(slot\), runtime\)/try encode(JavaScriptValue.Slot(sendableSlot.value), runtime)/' "$F"
+          grep -n 'sendableSlot' "$F"
+          test "$(grep -c 'sendableSlot' "$F")" -eq 2
+
       - name: Generate the iOS project (also installs CocoaPods)
         run: npx expo prebuild -p ios --clean
         env:
@@ -42,8 +52,6 @@ jobs:
             echo "checked $f"
           done
 
-      # Expo SDK 58 expects Xcode 27; Xcode 26 treats some of its Swift
-      # concurrency checks as errors. Swift 5 language mode makes them warnings.
       - name: Build the app without signing
         run: |
           WS=$(ls -d ios/*.xcworkspace | head -1)
@@ -61,8 +69,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            SWIFT_VERSION=5 \
-            SWIFT_STRICT_CONCURRENCY=minimal \
             build > build.log 2>&1
           CODE=$?
           tail -n 80 build.log
