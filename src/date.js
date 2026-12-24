@@ -1,0 +1,43 @@
+export const WD = ['일', '월', '화', '수', '목', '금', '토'];
+export const pad = (n) => String(n).padStart(2, '0');
+
+// Local calendar date as "YYYY-MM-DD" (never toISOString, which is UTC).
+export const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+export const parse = (s) => {
+  const [y, m, d] = String(s).split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1);
+};
+
+export const addDays = (s, n) => {
+  const d = parse(s);
+  d.setDate(d.getDate() + n);
+  return ymd(d);
+};
+
+export const today = () => ymd(new Date());
+
+export const fmtLong = (s) => {
+  const d = parse(s);
+  return `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${WD[d.getDay()]})`;
+};
+
+export const fmtShort = (s) => {
+  const d = parse(s);
+  return `${d.getMonth() + 1}월 ${d.getDate()}일 ${WD[d.getDay()]}요일`;
+};
+
+// "HH:MM" -> [h, m], or null when it isn't a valid time.
+export const parseTime = (t) => {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(t || '').trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const mi = Number(m[2]);
+  if (h > 23 || mi > 59) return null;
+  return [h, mi];
+};
+
+export const normTime = (t) => {
+  const p = parseTime(t);
+  return p ? `${pad(p[0])}:${pad(p[1])}` : '';
+};

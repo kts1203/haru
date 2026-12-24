@@ -1,0 +1,75 @@
+# Builds an UNSIGNED iPhone app file (Haru.ipa) on GitHub's free macOS runner.
+# Sign and install it from Windows with Sideloadly and a free Apple ID.
+# Run it from the repository's Actions tab ("Run workflow"), or by pushing to main.
+name: iOS app file (unsigned .ipa)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install packages
+        run: npm ci
+
+      - name: Generate the iOS project (also installs CocoaPods)
+        run: npx expo prebuild -p ios --clean
+        env:
+          CI: '1'
+
+      # A free Apple ID cannot sign the push-notification entitlement.
+      # The app only uses local (on-device) notifications, which don't need it.
+      - name: Remove the push entitlement
+        run: |
+          find ios -name '*.entitlements' -print0 | while IFS= read -r -d '' f; do
+            /usr/libexec/PlistBuddy -c 'Delete :aps-environment' "$f" 2>/dev/null || true
+            echo "checked $f"
+          done
+
+      - name: Build the app without signing
+        run: |
+          WS=$(ls -d ios/*.xcworkspace | head -1)
+          SCHEME=$(basename "$WS" .xcworkspace)
+          echo "workspace=$WS scheme=$SCHEME"
+          xcodebuild \
+            -workspace "$WS" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | tail -n 80
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: Package Haru.ipa
+        run: |
+          APP=$(ls -d build/Build/Products/Release-iphoneos/*.app | head -1)
+          echo "app=$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry Haru.ipa Payload
+          ls -lh Haru.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Haru-ipa
+          path: Haru.ipa
+          retention-days: 30

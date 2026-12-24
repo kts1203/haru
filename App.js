@@ -1,20 +1,808 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  AppState,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
+  useColorScheme,
+} from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { StyleSheet, Text, View } from 'react-native';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Ionicons } from '@expo/vector-icons';
+import { WD, addDays, fmtShort, normTime, parse, parseTime, today, ymd } from './src/date';
+import { DEFAULT_SETTINGS, getApiKey, loadAll, saveEvents, saveLogs, saveSettings, setApiKey } from './src/storage';
+import * as N from './src/notify';
+import { ask, errorText, tagLog } from './src/ai';
+
+const LIGHT = {
+  bg: '#ffffff', side: '#f7f7f5', hover: '#efefed', ink: '#37352f', strong: '#1a1a1a', muted: '#8b8a85',
+  line: '#ebebea', btn: '#111111', btnInk: '#ffffff', blue: '#2383e2', tag: '#e3f0fb', tagInk: '#1d64a8',
+  red: '#eb5757', warm: '#fbf3db', warmInk: '#8a6409',
+};
+const DARK = {
+  bg: '#191919', side: '#202020', hover: '#2a2a2a', ink: '#e6e6e4', strong: '#f5f5f4', muted: '#8f8f8c',
+  line: '#2f2f2f', btn: '#f2f2f2', btnInk: '#111111', blue: '#4a9ff0', tag: '#1c3347', tagInk: '#8cc4f5',
+  red: '#eb5757', warm: '#3a311b', warmInk: '#e7c76e',
+};
+
+const SUGS = [
+  ['최근 만난 사람', '최근에 누구 만났지?'],
+  ['이번 주 일정', '이번 주에 무슨 일정 있어?'],
+  ['지난달 돌아보기', '지난달에 뭐 했는지 정리해 줘'],
+  ['자주 간 장소', '요즘 자주 가는 장소가 어디야?'],
+];
+
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
 export default function App() {
   return (
-    <View style={styles.container}>
-      <Text>Open up App.js to start working on your app!</Text>
-      <StatusBar style="auto" />
+    <SafeAreaProvider>
+      <Main />
+    </SafeAreaProvider>
+  );
+}
+
+function Main() {
+  const dark = useColorScheme() === 'dark';
+  const c = dark ? DARK : LIGHT;
+  const s = useMemo(() => makeStyles(c), [c]);
+  const insets = useSafeAreaInsets();
+
+  const [loaded, setLoaded] = useState(false);
+  const [events, setEvents] = useState([]);
+  const [logs, setLogs] = useState({});
+  const [settings, setSettingsState] = useState(DEFAULT_SETTINGS);
+  const [apiKey, setKey] = useState('');
+  const [perm, setPerm] = useState('undetermined');
+  const [tab, setTab] = useState('cal');
+  const [sel, setSel] = useState(today());
+  const [month, setMonth] = useState(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1); });
+  const [now, setNow] = useState(today());
+  const [toast, setToast] = useState('');
+  const toastT = useRef();
+  const logRef = useRef(null);
+
+  const flash = useCallback((t) => {
+    setToast(t);
+    clearTimeout(toastT.current);
+    toastT.current = setTimeout(() => setToast(''), 2600);
+  }, []);
+
+  // ---- load ----
+  useEffect(() => {
+    (async () => {
+      await N.setupNotifications().catch(() => {});
+      const [d, k, p] = await Promise.all([loadAll(), getApiKey(), N.permissionState().catch(() => 'undetermined')]);
+      setEvents(d.events);
+      setLogs(d.logs);
+      setSettingsState(d.settings);
+      setKey(k);
+      setPerm(p);
+      setLoaded(true);
+    })();
+  }, []);
+
+  // Tapping a notification opens that day.
+  useEffect(
+    () =>
+      N.onTap((data) => {
+        setTab('cal');
+        if (data.date) openDay(data.date);
+        if (data.kind === 'log') setTimeout(() => logRef.current?.focus(), 400);
+      }),
+    []
+  );
+
+  // Coming back to the app refreshes "today" and the schedule.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st === 'active') {
+        setNow(today());
+        N.permissionState().then(setPerm).catch(() => {});
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
+  // Rebuild the phone's notification schedule whenever anything changes.
+  useEffect(() => {
+    if (!loaded || perm !== 'granted') return;
+    const t = setTimeout(() => N.reschedule({ events, logs, settings }).catch(() => {}), 600);
+    return () => clearTimeout(t);
+  }, [loaded, perm, events, logs, settings, now]);
+
+  // ---- mutations ----
+  const putEvents = (next) => { setEvents(next); saveEvents(next).catch(() => flash('저장하지 못했어요')); };
+  const putLogs = (fn) =>
+    setLogs((prev) => {
+      const next = fn(prev);
+      saveLogs(next).catch(() => flash('저장하지 못했어요'));
+      return next;
+    });
+  const putSettings = (patch) => {
+    const next = { ...settings, ...patch };
+    setSettingsState(next);
+    saveSettings(next).catch(() => {});
+  };
+
+  const openDay = (d) => {
+    setSel(d);
+    const p = parse(d);
+    setMonth(new Date(p.getFullYear(), p.getMonth(), 1));
+  };
+
+  const byDate = useMemo(() => {
+    const g = {};
+    for (const e of events) (g[e.date] ??= []).push(e);
+    for (const k in g) g[k].sort((a, b) => (a.time || '24').localeCompare(b.time || '24'));
+    return g;
+  }, [events]);
+
+  if (!loaded) {
+    return (
+      <View style={[s.fill, s.center]}>
+        <ActivityIndicator color={c.muted} />
+      </View>
+    );
+  }
+
+  return (
+    <View style={[s.fill, { paddingTop: insets.top, backgroundColor: c.bg }]}>
+      <StatusBar style={dark ? 'light' : 'dark'} />
+      <View style={s.fill}>
+        {tab === 'cal' && (
+          <CalendarTab
+            {...{ s, c, events, logs, byDate, sel, month, setMonth, openDay, now, settings, perm, apiKey, flash, putEvents, putLogs, logRef }}
+            goSettings={() => setTab('set')}
+          />
+        )}
+        {tab === 'chat' && <ChatTab {...{ s, c, events, logs, apiKey }} goSettings={() => setTab('set')} />}
+        {tab === 'set' && (
+          <SettingsTab
+            {...{ s, c, settings, putSettings, perm, setPerm, apiKey, setKey, flash, events, logs }}
+          />
+        )}
+      </View>
+
+      <View style={[s.tabbar, { paddingBottom: Math.max(insets.bottom, 6) }]}>
+        {[
+          ['cal', '캘린더', 'calendar-clear-outline', 'calendar-clear'],
+          ['chat', 'AI', 'chatbubble-outline', 'chatbubble'],
+          ['set', '설정', 'options-outline', 'options'],
+        ].map(([k, label, icon, iconOn]) => (
+          <Pressable key={k} style={s.tabbtn} onPress={() => setTab(k)} accessibilityRole="tab" accessibilityState={{ selected: tab === k }}>
+            <Ionicons name={tab === k ? iconOn : icon} size={23} color={tab === k ? c.strong : c.muted} />
+            <Text style={[s.tablabel, tab === k && { color: c.strong }]}>{label}</Text>
+          </Pressable>
+        ))}
+      </View>
+
+      {!!toast && (
+        <View pointerEvents="none" style={[s.toast, { bottom: 78 + insets.bottom }]}>
+          <Text style={s.toastText}>{toast}</Text>
+        </View>
+      )}
     </View>
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#fff',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-});
+/* ------------------------------------------------------------------ */
+/* Calendar                                                            */
+/* ------------------------------------------------------------------ */
+
+function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay, now, settings, perm, apiKey, flash, putEvents, putLogs, logRef, goSettings }) {
+  const [sheet, setSheet] = useState(null); // null | {} | event
+  const [draft, setDraft] = useState('');
+  const [dirty, setDirty] = useState(false);
+  const [tagging, setTagging] = useState(false);
+  const [armed, setArmed] = useState(null);
+
+  const log = logs[sel];
+  useEffect(() => { setDraft(log?.text || ''); setDirty(false); }, [sel, log?.text]);
+
+  const y = month.getFullYear();
+  const m = month.getMonth();
+  const first = new Date(y, m, 1).getDay();
+  const weeks = Math.ceil((first + new Date(y, m + 1, 0).getDate()) / 7);
+  const cells = Array.from({ length: weeks * 7 }, (_, i) => ymd(new Date(y, m, 1 - first + i)));
+
+  const tomorrow = addDays(now, 1);
+  const tmrEvents = byDate[tomorrow] || [];
+  const needLog = !logs[now] && settings.dailyOn && hhmm() >= settings.dailyTime;
+
+  const upcoming = events
+    .filter((e) => e.date >= now && e.date <= addDays(now, 14))
+    .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')))
+    .slice(0, 6);
+
+  const saveLog = async () => {
+    const text = draft.trim();
+    const date = sel;
+    setDirty(false);
+    if (!text) {
+      if (logs[date]) {
+        putLogs((p) => { const n = { ...p }; delete n[date]; return n; });
+        flash('기록을 비웠어요');
+      }
+      return;
+    }
+    const prev = logs[date];
+    const keep = prev && prev.text === text ? prev.tags || null : null;
+    putLogs((p) => ({ ...p, [date]: { date, text, tags: keep, updatedAt: Date.now() } }));
+    flash('기록을 저장했어요');
+    if (keep || !apiKey) return;
+    setTagging(true);
+    try {
+      const tags = await tagLog({ apiKey, date, text, events });
+      if (tags) {
+        putLogs((p) => (p[date]?.text === text ? { ...p, [date]: { ...p[date], tags } } : p));
+        flash('AI가 이 날을 기억했어요');
+      }
+    } catch (e) {
+      flash(errorText(e));
+    } finally {
+      setTagging(false);
+    }
+  };
+
+  const del = (id) => {
+    if (armed !== id) {
+      setArmed(id);
+      setTimeout(() => setArmed((a) => (a === id ? null : a)), 3000);
+      return;
+    }
+    setArmed(null);
+    putEvents(events.filter((e) => e.id !== id));
+    flash('일정을 삭제했어요');
+  };
+
+  return (
+    <KeyboardAvoidingView style={s.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
+        <View style={s.ph}>
+          <Text style={s.h1}>{`${y}년 ${m + 1}월`}</Text>
+          <View style={s.row}>
+            <IconBtn s={s} c={c} name="chevron-back" label="이전 달" onPress={() => setMonth(new Date(y, m - 1, 1))} />
+            <Pressable style={s.pill} onPress={() => openDay(today())}><Text style={s.pillText}>오늘</Text></Pressable>
+            <IconBtn s={s} c={c} name="chevron-forward" label="다음 달" onPress={() => setMonth(new Date(y, m + 1, 1))} />
+          </View>
+        </View>
+
+        {perm !== 'granted' && N.supported && (
+          <Callout s={s} c={c} icon="notifications-outline" text="알림을 켜면 기록 시간과 하루 전 일정을 알려 드려요." action="켜기" onPress={goSettings} />
+        )}
+        {tmrEvents.length > 0 && (
+          <Callout s={s} c={c} icon="notifications-outline" bold="내일 일정"
+            text={tmrEvents.map((e) => (e.time ? e.time + ' ' : '') + e.title).join(', ')}
+            action="보기" onPress={() => openDay(tomorrow)} />
+        )}
+        {needLog && (
+          <Callout s={s} c={c} warm icon="create-outline" bold="오늘 기록" text="오늘 하루는 어땠나요?" action="기록하기"
+            onPress={() => { openDay(now); setTimeout(() => logRef.current?.focus(), 200); }} />
+        )}
+
+        <View style={s.wd}>
+          {WD.map((w) => <Text key={w} style={s.wdText}>{w}</Text>)}
+        </View>
+        <View style={s.grid}>
+          {cells.map((d) => {
+            const inMonth = parse(d).getMonth() === m;
+            const isSel = d === sel;
+            const isToday = d === now;
+            const has = !!byDate[d];
+            const lg = !!logs[d];
+            return (
+              <Pressable key={d} style={s.cell} onPress={() => openDay(d)} accessibilityLabel={`${fmtShort(d)}${has ? ', 일정 있음' : ''}${lg ? ', 기록 있음' : ''}`}>
+                <View style={[s.num, isSel && { backgroundColor: c.btn }, isToday && { backgroundColor: c.red }]}>
+                  <Text style={[s.numText, !inMonth && { color: c.muted, opacity: 0.5 }, (isSel || isToday) && { color: isToday ? '#fff' : c.btnInk, fontWeight: '700' }]}>
+                    {parse(d).getDate()}
+                  </Text>
+                </View>
+                <View style={s.dots}>
+                  {has && <View style={[s.dot, { backgroundColor: c.blue }]} />}
+                  {lg && <View style={[s.dot, { backgroundColor: c.muted }]} />}
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Text style={s.h2}>{(sel === now ? '오늘, ' : '') + fmtShort(sel)}</Text>
+
+        <View style={s.sh}>
+          <Text style={s.label}>일정</Text>
+          <Pressable style={s.shBtn} onPress={() => setSheet({})}>
+            <Ionicons name="add" size={16} color={c.muted} />
+            <Text style={s.muted}>새 일정</Text>
+          </Pressable>
+        </View>
+        {(byDate[sel] || []).length === 0 ? (
+          <Text style={[s.muted, s.empty]}>일정이 없어요.</Text>
+        ) : (
+          byDate[sel].map((e) => (
+            <Pressable key={e.id} style={s.item} onPress={() => setSheet(e)}>
+              <Text style={s.itemTime}>{e.time || '종일'}</Text>
+              <View style={s.fill}>
+                <Text style={s.body}>{e.title}</Text>
+                {!!(e.people || e.place || e.note) && (
+                  <Text style={s.small}>{[e.people && '함께 ' + e.people, e.place, e.note].filter(Boolean).join(' · ')}</Text>
+                )}
+              </View>
+              <Pressable onPress={() => del(e.id)} hitSlop={8} style={s.delBtn}>
+                <Text style={[s.small, armed === e.id && { color: c.red, fontWeight: '600' }]}>{armed === e.id ? '정말 삭제' : '삭제'}</Text>
+              </Pressable>
+            </Pressable>
+          ))
+        )}
+
+        <View style={[s.sh, { marginTop: 22 }]}>
+          <Text style={s.label}>이 날 한 일</Text>
+        </View>
+        <TextInput
+          ref={logRef}
+          style={s.logInput}
+          multiline
+          value={draft}
+          onChangeText={(t) => { setDraft(t); setDirty(true); }}
+          placeholder="누구를 만났고, 어디에 갔고, 무엇을 했는지 편하게 적어 보세요."
+          placeholderTextColor={c.muted}
+          textAlignVertical="top"
+        />
+        <View style={[s.row, s.between, { marginTop: 8 }]}>
+          <Text style={s.small}>
+            {tagging ? 'AI가 읽고 기억하는 중…' : log ? `${new Date(log.updatedAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' })}에 저장됨` : dirty ? '저장 안 됨' : ''}
+          </Text>
+          <Pressable style={s.btn} onPress={saveLog}><Text style={s.btnText}>기록 저장</Text></Pressable>
+        </View>
+        {log?.tags && (
+          <View style={s.tags}>
+            {log.tags.people.map((t) => <Text key={'p' + t} style={[s.tag, s.tagP]}>{t}</Text>)}
+            {[...log.tags.places, ...log.tags.activities].map((t, i) => <Text key={'o' + i} style={s.tag}>{t}</Text>)}
+          </View>
+        )}
+
+        <View style={[s.sh, { marginTop: 26 }]}>
+          <Text style={s.label}>다가오는 일정</Text>
+        </View>
+        {upcoming.length === 0 ? (
+          <Text style={[s.muted, s.empty]}>2주 안에 잡힌 일정이 없어요.</Text>
+        ) : (
+          upcoming.map((e) => {
+            const p = parse(e.date);
+            const lbl = e.date === now ? '오늘' : e.date === tomorrow ? '내일' : `${p.getMonth() + 1}/${p.getDate()} ${WD[p.getDay()]}`;
+            return (
+              <Pressable key={e.id} style={s.item} onPress={() => openDay(e.date)}>
+                <Text style={[s.itemTime, { width: 68 }]}>{lbl}</Text>
+                <View style={s.fill}>
+                  <Text style={s.body}>{e.title}</Text>
+                  {!!(e.time || e.people || e.place) && <Text style={s.small}>{[e.time, e.people, e.place].filter(Boolean).join(' · ')}</Text>}
+                </View>
+              </Pressable>
+            );
+          })
+        )}
+      </ScrollView>
+
+      <EventSheet
+        s={s} c={c} open={!!sheet} ev={sheet} date={sel}
+        onClose={() => setSheet(null)}
+        onSave={(ev) => {
+          const exists = events.some((e) => e.id === ev.id);
+          putEvents(exists ? events.map((e) => (e.id === ev.id ? ev : e)) : [...events, ev]);
+          setSheet(null);
+          flash(exists ? '일정을 고쳤어요' : '일정을 추가했어요');
+        }}
+      />
+    </KeyboardAvoidingView>
+  );
+}
+
+function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
+  const insets = useSafeAreaInsets();
+  const [f, setF] = useState({ title: '', date, time: '', people: '', place: '', note: '' });
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    if (open) {
+      setF({ title: ev?.title || '', date: ev?.date || date, time: ev?.time || '', people: ev?.people || '', place: ev?.place || '', note: ev?.note || '' });
+      setErr('');
+    }
+  }, [open, ev, date]);
+  const set = (k) => (v) => setF((p) => ({ ...p, [k]: v }));
+
+  const submit = () => {
+    if (!f.title.trim()) return setErr('제목을 적어 주세요.');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date) || isNaN(parse(f.date))) return setErr('날짜는 2026-12-25 형식으로 적어 주세요.');
+    if (f.time && !parseTime(f.time)) return setErr('시간은 19:30 형식으로 적어 주세요.');
+    onSave({
+      id: ev?.id || newId(),
+      title: f.title.trim(),
+      date: f.date,
+      time: normTime(f.time),
+      people: f.people.trim(),
+      place: f.place.trim(),
+      note: f.note.trim(),
+      updatedAt: Date.now(),
+    });
+  };
+
+  return (
+    <Modal visible={open} transparent animationType="slide" onRequestClose={onClose}>
+      <KeyboardAvoidingView style={s.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <Pressable style={s.scrim} onPress={onClose} />
+        <View style={[s.sheet, { paddingBottom: 18 + insets.bottom }]}>
+          <View style={s.grab} />
+          <Text style={[s.h2, { marginTop: 0 }]}>{ev?.id ? '일정 수정' : '새 일정'}</Text>
+          <Field s={s} c={c} label="제목" value={f.title} onChangeText={set('title')} placeholder="예: 민지랑 저녁 약속" autoFocus />
+          <View style={s.row2}>
+            <Field s={s} c={c} label="날짜" value={f.date} onChangeText={set('date')} placeholder="2026-12-25" keyboardType="numbers-and-punctuation" />
+            <Field s={s} c={c} label="시간 (선택)" value={f.time} onChangeText={set('time')} placeholder="19:00" keyboardType="numbers-and-punctuation" />
+          </View>
+          <View style={s.row2}>
+            <Field s={s} c={c} label="함께하는 사람" value={f.people} onChangeText={set('people')} placeholder="민지, 준호" />
+            <Field s={s} c={c} label="장소" value={f.place} onChangeText={set('place')} placeholder="성수동" />
+          </View>
+          <Field s={s} c={c} label="메모" value={f.note} onChangeText={set('note')} placeholder="선택" />
+          {!!err && <Text style={[s.small, { color: c.red, marginTop: 6 }]}>{err}</Text>}
+          <View style={[s.row, { justifyContent: 'flex-end', gap: 8, marginTop: 14 }]}>
+            <Pressable style={s.ghost} onPress={onClose}><Text style={s.body}>취소</Text></Pressable>
+            <Pressable style={s.btn} onPress={submit}><Text style={s.btnText}>{ev?.id ? '저장' : '추가'}</Text></Pressable>
+          </View>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Chat                                                                */
+/* ------------------------------------------------------------------ */
+
+function ChatTab({ s, c, events, logs, apiKey, goSettings }) {
+  const [msgs, setMsgs] = useState([]);
+  const [q, setQ] = useState('');
+  const [busy, setBusy] = useState(false);
+  const scroller = useRef(null);
+
+  const send = async (text) => {
+    const t = (text ?? q).trim();
+    if (!t || busy) return;
+    setQ('');
+    const hist = [...msgs, { role: 'user', content: t }];
+    setMsgs(hist);
+    setBusy(true);
+    try {
+      const a = await ask({ apiKey, history: hist, events, logs });
+      setMsgs([...hist, { role: 'assistant', content: a }]);
+    } catch (e) {
+      setMsgs([...hist, { role: 'assistant', content: errorText(e), error: true }]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <KeyboardAvoidingView style={s.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined} keyboardVerticalOffset={0}>
+      <ScrollView
+        ref={scroller}
+        contentContainerStyle={[s.page, { flexGrow: 1 }]}
+        onContentSizeChange={() => scroller.current?.scrollToEnd({ animated: true })}
+        keyboardShouldPersistTaps="handled"
+      >
+        {msgs.length === 0 ? (
+          <View style={s.hero}>
+            <Text style={[s.h1, { textAlign: 'center' }]}>무엇이 궁금하세요?</Text>
+            <Text style={[s.muted, { textAlign: 'center', marginTop: 6, marginBottom: 22 }]}>
+              {apiKey
+                ? '남겨 둔 일정과 하루 기록을 기억하고 있어요.\n"준호 만난 날 언제였고 뭐 했지?"처럼 물어보세요.'
+                : 'AI 대화를 쓰려면 설정에서 Claude API 키를 넣어 주세요.'}
+            </Text>
+            {apiKey ? (
+              <View style={s.sugs}>
+                {SUGS.map(([label, text]) => (
+                  <Pressable key={label} style={s.sug} onPress={() => send(text)}>
+                    <Text style={[s.body, { fontWeight: '600' }]}>{label}</Text>
+                    <Text style={s.small}>{text}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : (
+              <Pressable style={s.btn} onPress={goSettings}><Text style={s.btnText}>설정으로 가기</Text></Pressable>
+            )}
+          </View>
+        ) : (
+          msgs.map((m, i) =>
+            m.role === 'user' ? (
+              <View key={i} style={s.userMsg}><Text style={s.msgText} selectable>{m.content}</Text></View>
+            ) : (
+              <View key={i} style={s.botRow}>
+                <View style={s.av}><Ionicons name="sparkles-outline" size={14} color={c.ink} /></View>
+                <Text style={[s.msgText, s.fill, m.error && { color: c.muted }]} selectable>{m.content}</Text>
+              </View>
+            )
+          )
+        )}
+        {busy && (
+          <View style={s.botRow}>
+            <View style={s.av}><Ionicons name="sparkles-outline" size={14} color={c.ink} /></View>
+            <Text style={[s.msgText, { color: c.muted }]}>생각하는 중…</Text>
+          </View>
+        )}
+      </ScrollView>
+
+      <View style={s.composerWrap}>
+        <View style={s.composer}>
+          <TextInput
+            style={s.composerInput}
+            value={q}
+            onChangeText={setQ}
+            placeholder="기록에 대해 무엇이든 물어보세요"
+            placeholderTextColor={c.muted}
+            multiline
+            editable={!!apiKey}
+            onSubmitEditing={() => send()}
+            blurOnSubmit={false}
+          />
+          <Pressable
+            style={[s.send, (!q.trim() || busy) && { opacity: 0.3 }]}
+            onPress={() => send()}
+            disabled={!q.trim() || busy}
+            accessibilityLabel="보내기"
+          >
+            <Ionicons name="arrow-up" size={20} color={c.btnInk} />
+          </Pressable>
+        </View>
+      </View>
+    </KeyboardAvoidingView>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings                                                            */
+/* ------------------------------------------------------------------ */
+
+function SettingsTab({ s, c, settings, putSettings, perm, setPerm, apiKey, setKey, flash, events, logs }) {
+  const [daily, setDaily] = useState(settings.dailyTime);
+  const [remind, setRemind] = useState(settings.remindTime);
+  const [keyDraft, setKeyDraft] = useState('');
+  const [count, setCount] = useState(null);
+
+  const commitTime = (k, v, reset) => {
+    const t = normTime(v);
+    if (!t) { reset(settings[k]); flash('시간은 21:00 형식으로 적어 주세요'); return; }
+    reset(t);
+    if (t !== settings[k]) { putSettings({ [k]: t }); flash('설정을 저장했어요'); }
+  };
+
+  const enable = async () => {
+    const p = await N.askPermission().catch(() => 'denied');
+    setPerm(p);
+    if (p === 'granted') {
+      const n = await N.reschedule({ events, logs, settings }).catch(() => 0);
+      setCount(n);
+      flash('알림을 켰어요');
+    } else flash('알림이 허용되지 않았어요. 휴대폰 설정에서 켜 주세요.');
+  };
+
+  return (
+    <KeyboardAvoidingView style={s.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
+        <Text style={[s.h1, { marginBottom: 18 }]}>설정</Text>
+
+        <Text style={s.gl}>알림</Text>
+        <View style={s.grp}>
+          <View style={s.setItem}>
+            <View style={s.fill}>
+              <Text style={s.setTitle}>매일 하루 기록 알림</Text>
+              <Text style={s.small}>이 시간에 "오늘 뭐 했어요?" 하고 물어봐요. 이미 적었으면 건너뛰어요.</Text>
+            </View>
+            <TextInput style={s.time} value={daily} onChangeText={setDaily} onEndEditing={() => commitTime('dailyTime', daily, setDaily)} onBlur={() => commitTime('dailyTime', daily, setDaily)} keyboardType="numbers-and-punctuation" maxLength={5} />
+            <Switch value={settings.dailyOn} onValueChange={(v) => putSettings({ dailyOn: v })} />
+          </View>
+          <View style={[s.setItem, s.topLine]}>
+            <View style={s.fill}>
+              <Text style={s.setTitle}>하루 전 일정 리마인드</Text>
+              <Text style={s.small}>내일 일정이 있으면 오늘 이 시간에 알려 드려요.</Text>
+            </View>
+            <TextInput style={s.time} value={remind} onChangeText={setRemind} onEndEditing={() => commitTime('remindTime', remind, setRemind)} onBlur={() => commitTime('remindTime', remind, setRemind)} keyboardType="numbers-and-punctuation" maxLength={5} />
+            <Switch value={settings.remindOn} onValueChange={(v) => putSettings({ remindOn: v })} />
+          </View>
+          <View style={[s.setItem, s.topLine]}>
+            <View style={s.fill}>
+              <Text style={s.setTitle}>휴대폰 알림</Text>
+              <Text style={s.small}>
+                {!N.supported
+                  ? '웹 미리보기에서는 알림을 쓸 수 없어요. 휴대폰에서 열어 주세요.'
+                  : perm === 'granted'
+                    ? `켜져 있어요. 앱을 닫아도 휴대폰이 정해진 시간에 알려 줘요.${count != null ? ` (예약된 알림 ${count}개)` : ''}`
+                    : perm === 'denied'
+                      ? '꺼져 있어요. 휴대폰 설정 > 알림에서 이 앱을 허용해 주세요.'
+                      : '알림을 켜면 위 시간에 알려 드려요.'}
+              </Text>
+            </View>
+            {N.supported && perm !== 'granted' && perm !== 'denied' && (
+              <Pressable style={s.btn} onPress={enable}><Text style={s.btnText}>켜기</Text></Pressable>
+            )}
+            {N.supported && perm === 'granted' && (
+              <Pressable style={s.ghostLine} onPress={() => N.sendTest().then(() => flash('5초 뒤에 테스트 알림이 와요'))}>
+                <Text style={s.body}>테스트</Text>
+              </Pressable>
+            )}
+          </View>
+        </View>
+
+        <Text style={s.gl}>AI</Text>
+        <View style={s.grp}>
+          <View style={[s.setItem, { alignItems: 'flex-start', flexDirection: 'column', gap: 10 }]}>
+            <View>
+              <Text style={s.setTitle}>Claude API 키</Text>
+              <Text style={s.small}>
+                {apiKey
+                  ? `저장됨 (…${apiKey.slice(-4)}). 휴대폰의 보안 저장소에만 보관돼요.`
+                  : 'AI 대화와 기록 정리에 필요해요. platform.claude.com의 API Keys에서 만들 수 있고, 사용한 만큼 요금이 나가요.'}
+              </Text>
+            </View>
+            <TextInput
+              style={[s.input, { alignSelf: 'stretch' }]}
+              value={keyDraft}
+              onChangeText={setKeyDraft}
+              placeholder={apiKey ? '새 키로 바꾸려면 입력' : 'sk-ant-…'}
+              placeholderTextColor={c.muted}
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <View style={[s.row, { gap: 8 }]}>
+              <Pressable
+                style={[s.btn, !keyDraft.trim() && { opacity: 0.35 }]}
+                disabled={!keyDraft.trim()}
+                onPress={async () => { const k = keyDraft.trim(); await setApiKey(k); setKey(k); setKeyDraft(''); flash('API 키를 저장했어요'); }}
+              >
+                <Text style={s.btnText}>저장</Text>
+              </Pressable>
+              {!!apiKey && (
+                <Pressable style={s.ghostLine} onPress={async () => { await setApiKey(''); setKey(''); flash('API 키를 지웠어요'); }}>
+                  <Text style={s.body}>지우기</Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+        </View>
+
+        <Text style={s.gl}>기록</Text>
+        <View style={s.grp}>
+          <View style={s.setItem}>
+            <Text style={s.small}>일정 {events.length}개 · 하루 기록 {Object.keys(logs).length}일. 모든 기록은 이 휴대폰 안에만 저장돼요. AI에게 물을 때만 Claude API로 보내져요.</Text>
+          </View>
+        </View>
+      </ScrollView>
+    </KeyboardAvoidingView>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Small pieces                                                        */
+/* ------------------------------------------------------------------ */
+
+function hhmm() {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function IconBtn({ s, c, name, label, onPress }) {
+  return (
+    <Pressable style={s.iconBtn} onPress={onPress} accessibilityLabel={label} hitSlop={6}>
+      <Ionicons name={name} size={20} color={c.ink} />
+    </Pressable>
+  );
+}
+
+function Callout({ s, c, icon, bold, text, action, onPress, warm }) {
+  return (
+    <View style={[s.callout, warm && { backgroundColor: c.warm }]}>
+      <Ionicons name={icon} size={18} color={warm ? c.warmInk : c.muted} />
+      <Text style={[s.body, s.fill, { fontSize: 14 }]} numberOfLines={2}>
+        {bold ? <Text style={{ fontWeight: '700', color: c.strong }}>{bold} · </Text> : null}
+        {text}
+      </Text>
+      <Pressable style={s.calloutBtn} onPress={onPress}><Text style={[s.body, { fontSize: 13 }]}>{action}</Text></Pressable>
+    </View>
+  );
+}
+
+function Field({ s, c, label, ...props }) {
+  return (
+    <View style={[s.fill, { marginTop: 10 }]}>
+      <Text style={s.fieldLabel}>{label}</Text>
+      <TextInput style={s.input} placeholderTextColor={c.muted} {...props} />
+    </View>
+  );
+}
+
+function makeStyles(c) {
+  return StyleSheet.create({
+    fill: { flex: 1, backgroundColor: 'transparent' },
+    center: { alignItems: 'center', justifyContent: 'center', backgroundColor: c.bg },
+    page: { padding: 18, paddingBottom: 40, backgroundColor: c.bg, maxWidth: 720, width: '100%', alignSelf: 'center' },
+    row: { flexDirection: 'row', alignItems: 'center' },
+    row2: { flexDirection: 'row', gap: 10 },
+    between: { justifyContent: 'space-between' },
+    h1: { fontSize: 26, fontWeight: '700', color: c.strong, letterSpacing: -0.5 },
+    h2: { fontSize: 20, fontWeight: '700', color: c.strong, marginTop: 22, marginBottom: 10, letterSpacing: -0.4 },
+    body: { fontSize: 15, color: c.ink, lineHeight: 22 },
+    muted: { fontSize: 14, color: c.muted },
+    small: { fontSize: 13, color: c.muted, lineHeight: 19 },
+    label: { fontSize: 13, fontWeight: '600', color: c.muted },
+    empty: { paddingVertical: 8, paddingHorizontal: 8 },
+    ph: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 },
+    iconBtn: { width: 40, height: 40, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+    pill: { borderWidth: 1, borderColor: c.line, borderRadius: 8, paddingHorizontal: 12, height: 36, justifyContent: 'center' },
+    pillText: { fontSize: 14, color: c.ink, fontWeight: '500' },
+
+    callout: { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: c.side, borderRadius: 10, paddingVertical: 10, paddingLeft: 14, paddingRight: 10, marginBottom: 8 },
+    calloutBtn: { backgroundColor: c.bg, borderWidth: 1, borderColor: c.line, borderRadius: 8, paddingHorizontal: 12, height: 34, justifyContent: 'center' },
+
+    wd: { flexDirection: 'row', marginTop: 6 },
+    wdText: { width: `${100 / 7}%`, textAlign: 'center', fontSize: 12, color: c.muted, paddingVertical: 6 },
+    grid: { flexDirection: 'row', flexWrap: 'wrap' },
+    cell: { width: `${100 / 7}%`, height: 54, alignItems: 'center', paddingTop: 4 },
+    num: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
+    numText: { fontSize: 15, color: c.ink },
+    dots: { flexDirection: 'row', gap: 3, height: 8, alignItems: 'center', marginTop: 2 },
+    dot: { width: 5, height: 5, borderRadius: 3 },
+
+    sh: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 },
+    shBtn: { flexDirection: 'row', alignItems: 'center', gap: 2, paddingHorizontal: 8, height: 32 },
+    item: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10, paddingHorizontal: 8, borderRadius: 8 },
+    itemTime: { width: 46, fontSize: 13, color: c.muted, fontVariant: ['tabular-nums'] },
+    delBtn: { paddingHorizontal: 6, paddingVertical: 4 },
+
+    logInput: { minHeight: 140, backgroundColor: c.side, borderRadius: 10, padding: 14, fontSize: 16, lineHeight: 25, color: c.ink },
+    tags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 12 },
+    tag: { fontSize: 12, color: c.ink, borderWidth: 1, borderColor: c.line, backgroundColor: c.side, borderRadius: 99, paddingHorizontal: 10, paddingVertical: 3, overflow: 'hidden' },
+    tagP: { backgroundColor: c.tag, color: c.tagInk, borderColor: 'transparent' },
+
+    btn: { backgroundColor: c.btn, borderRadius: 8, paddingHorizontal: 16, height: 40, alignItems: 'center', justifyContent: 'center' },
+    btnText: { color: c.btnInk, fontWeight: '600', fontSize: 15 },
+    ghost: { borderRadius: 8, paddingHorizontal: 16, height: 40, justifyContent: 'center' },
+    ghostLine: { borderRadius: 8, paddingHorizontal: 14, height: 38, justifyContent: 'center', borderWidth: 1, borderColor: c.line },
+
+    scrim: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(15,15,15,0.35)' },
+    sheet: { position: 'absolute', left: 0, right: 0, bottom: 0, backgroundColor: c.bg, borderTopLeftRadius: 16, borderTopRightRadius: 16, paddingHorizontal: 18, paddingTop: 10 },
+    grab: { width: 36, height: 4, borderRadius: 2, backgroundColor: c.line, alignSelf: 'center', marginBottom: 14 },
+    fieldLabel: { fontSize: 13, color: c.muted, marginBottom: 4 },
+    input: { backgroundColor: c.side, borderRadius: 8, paddingHorizontal: 12, height: 44, fontSize: 16, color: c.ink },
+
+    hero: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingVertical: 40 },
+    sugs: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, width: '100%' },
+    sug: { flexGrow: 1, flexBasis: '45%', borderWidth: 1, borderColor: c.line, borderRadius: 12, padding: 12, gap: 2 },
+    userMsg: { alignSelf: 'flex-end', maxWidth: '82%', backgroundColor: c.hover, borderRadius: 20, paddingVertical: 10, paddingHorizontal: 16, marginBottom: 18 },
+    botRow: { flexDirection: 'row', gap: 12, alignItems: 'flex-start', marginBottom: 22 },
+    av: { width: 28, height: 28, borderRadius: 14, borderWidth: 1, borderColor: c.line, alignItems: 'center', justifyContent: 'center', marginTop: 1 },
+    msgText: { fontSize: 15.5, lineHeight: 25, color: c.ink },
+    composerWrap: { paddingHorizontal: 14, paddingTop: 6, paddingBottom: 10, backgroundColor: c.bg },
+    composer: { flexDirection: 'row', alignItems: 'flex-end', gap: 8, backgroundColor: c.side, borderWidth: 1, borderColor: c.line, borderRadius: 26, paddingLeft: 18, padding: 6, maxWidth: 720, width: '100%', alignSelf: 'center' },
+    composerInput: { flex: 1, fontSize: 16, color: c.ink, maxHeight: 140, paddingTop: 9, paddingBottom: 9 },
+    send: { width: 38, height: 38, borderRadius: 19, backgroundColor: c.btn, alignItems: 'center', justifyContent: 'center' },
+
+    gl: { fontSize: 13, fontWeight: '600', color: c.muted, marginBottom: 8, marginLeft: 4 },
+    grp: { borderWidth: 1, borderColor: c.line, borderRadius: 12, marginBottom: 22, overflow: 'hidden' },
+    setItem: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14 },
+    topLine: { borderTopWidth: 1, borderTopColor: c.line },
+    setTitle: { fontSize: 15, fontWeight: '600', color: c.strong, marginBottom: 2 },
+    time: { width: 64, height: 38, borderRadius: 8, backgroundColor: c.side, textAlign: 'center', fontSize: 15, color: c.ink, fontVariant: ['tabular-nums'] },
+
+    tabbar: { flexDirection: 'row', borderTopWidth: 1, borderTopColor: c.line, backgroundColor: c.bg, paddingTop: 6 },
+    tabbtn: { flex: 1, alignItems: 'center', gap: 2, paddingVertical: 2 },
+    tablabel: { fontSize: 11, color: c.muted },
+    toast: { position: 'absolute', alignSelf: 'center', backgroundColor: c.btn, borderRadius: 99, paddingHorizontal: 16, paddingVertical: 9 },
+    toastText: { color: c.btnInk, fontSize: 14 },
+  });
+}
