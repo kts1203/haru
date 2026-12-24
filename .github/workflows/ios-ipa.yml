@@ -10,16 +10,16 @@ on:
 
 jobs:
   build:
-    # A fixed image label instead of macos-latest: the first run on
+    # Expo SDK 58 needs Xcode 27 (macOS 26 image). The first run on
     # macos-latest was never picked up by a hosted runner.
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          xcode-version: "27"
 
       - uses: actions/setup-node@v4
         with:
