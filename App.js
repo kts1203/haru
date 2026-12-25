@@ -70,6 +70,7 @@ function Main() {
   const [apiKey, setKey] = useState('');
   const [perm, setPerm] = useState('undetermined');
   const [tab, setTab] = useState('cal');
+  const tabIn = useRef(new Animated.Value(1)).current;
   const [sel, setSel] = useState(today());
   const [month, setMonth] = useState(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1); });
   const [now, setNow] = useState(today());
@@ -127,7 +128,7 @@ function Main() {
   }, [loaded, perm, events, logs, settings, now]);
 
   // ---- mutations ----
-  const putEvents = (next) => { setEvents(next); saveEvents(next).catch(() => flash('저장하지 못했어요')); };
+  const putEvents = (next) => { ease(); setEvents(next); saveEvents(next).catch(() => flash('저장하지 못했어요')); };
   const putLogs = (fn) =>
     setLogs((prev) => {
       const next = fn(prev);
@@ -140,7 +141,16 @@ function Main() {
     saveSettings(next).catch(() => {});
   };
 
+  const switchTab = (k) => {
+    if (k === tab) return;
+    tabIn.setValue(0);
+    setTab(k);
+    Animated.timing(tabIn, { toValue: 1, duration: 260, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+  };
+
   const openDay = (d) => {
+    // Picking another day of the month on screen: let the day's list settle in smoothly.
+    if (d.slice(0, 7) === ymd(month).slice(0, 7)) ease(200);
     setSel(d);
     const p = parse(d);
     setMonth(new Date(p.getFullYear(), p.getMonth(), 1));
@@ -153,7 +163,9 @@ function Main() {
       const end = lastDay(e);
       for (let d = e.date, i = 0; d <= end && i < 62; d = addDays(d, 1), i++) (g[d] ??= []).push(e);
     }
-    for (const k in g) g[k].sort((a, b) => (a.time || '24').localeCompare(b.time || '24'));
+    // Multi-day events (the trip itself) first, then the day's own events by time.
+    const rank = (e) => (lastDay(e) !== e.date ? '0' : '1') + (e.time || '24');
+    for (const k in g) g[k].sort((a, b) => rank(a).localeCompare(rank(b)));
     return g;
   }, [events]);
 
@@ -168,20 +180,20 @@ function Main() {
   return (
     <View style={[s.fill, { paddingTop: insets.top, backgroundColor: c.bg }]}>
       <StatusBar style={dark ? 'light' : 'dark'} />
-      <View style={s.fill}>
+      <Animated.View style={[s.fill, { opacity: tabIn, transform: [{ translateY: tabIn.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }) }] }]}>
         {tab === 'cal' && (
           <CalendarTab
-            {...{ s, c, events, logs, byDate, sel, month, setMonth, openDay, now, settings, perm, apiKey, flash, putEvents, putLogs, logRef }}
-            goSettings={() => setTab('set')}
+            {...{ s, c, events, logs, byDate, sel, setSel, month, setMonth, openDay, now, settings, perm, apiKey, flash, putEvents, putLogs, logRef }}
+            goSettings={() => switchTab('set')}
           />
         )}
-        {tab === 'chat' && <ChatTab {...{ s, c, events, logs, apiKey }} goSettings={() => setTab('set')} />}
+        {tab === 'chat' && <ChatTab {...{ s, c, events, logs, apiKey }} goSettings={() => switchTab('set')} />}
         {tab === 'set' && (
           <SettingsTab
             {...{ s, c, settings, putSettings, perm, setPerm, apiKey, setKey, flash, events, logs }}
           />
         )}
-      </View>
+      </Animated.View>
 
       <View style={[s.tabbar, { paddingBottom: Math.max(insets.bottom, 6) }]}>
         {[
@@ -189,7 +201,7 @@ function Main() {
           ['chat', 'AI', 'chatbubble-outline', 'chatbubble'],
           ['set', '설정', 'options-outline', 'options'],
         ].map(([k, label, icon, iconOn]) => (
-          <Pressable key={k} style={s.tabbtn} onPress={() => setTab(k)} accessibilityRole="tab" accessibilityState={{ selected: tab === k }}>
+          <Pressable key={k} style={s.tabbtn} onPress={() => switchTab(k)} accessibilityRole="tab" accessibilityState={{ selected: tab === k }}>
             <Ionicons name={tab === k ? iconOn : icon} size={23} color={tab === k ? c.strong : c.muted} />
             <Text style={[s.tablabel, tab === k && { color: c.strong }]}>{label}</Text>
           </Pressable>
@@ -209,7 +221,7 @@ function Main() {
 /* Calendar                                                            */
 /* ------------------------------------------------------------------ */
 
-function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay, now, settings, perm, apiKey, flash, putEvents, putLogs, logRef, goSettings }) {
+function CalendarTab({ s, c, events, logs, byDate, sel, setSel, month, setMonth, openDay, now, settings, perm, apiKey, flash, putEvents, putLogs, logRef, goSettings }) {
   const [sheet, setSheet] = useState(null); // null | {} | event
   const [draft, setDraft] = useState('');
   const [feel, setFeel] = useState('');
@@ -232,14 +244,18 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
   const [calW, setCalW] = useState(0);
   const calWRef = useRef(0);
   const calX = useRef(new Animated.Value(0)).current;
+  const calH = useRef(new Animated.Value(weeksIn(month) * CELL_H)).current;
+  useEffect(() => {
+    Animated.timing(calH, { toValue: weeksIn(month) * CELL_H, duration: 260, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start();
+  }, [month, calH]);
   const shifted = useRef(false);
   const slideMonth = useCallback(
-    (dir, from = 0) => {
+    (dir, from = 0, target) => {
       const w = calWRef.current || 360;
       calX.setValue(from);
-      Animated.timing(calX, { toValue: -dir * w, duration: 220, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start(() => {
+      Animated.timing(calX, { toValue: -dir * w, duration: 280, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start(() => {
         shifted.current = true;
-        setMonth((p) => new Date(p.getFullYear(), p.getMonth() + dir, 1));
+        setMonth((p) => (target ? new Date(parse(target).getFullYear(), parse(target).getMonth(), 1) : new Date(p.getFullYear(), p.getMonth() + dir, 1)));
       });
     },
     [calX, setMonth]
@@ -249,7 +265,7 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
     if (shifted.current) { shifted.current = false; calX.setValue(0); }
   }, [month, calX]);
   const swipe = useMemo(() => {
-    const settle = () => { setScrollOn(true); Animated.spring(calX, { toValue: 0, useNativeDriver: false }).start(); };
+    const settle = () => { setScrollOn(true); Animated.spring(calX, { toValue: 0, damping: 22, stiffness: 220, useNativeDriver: false }).start(); };
     return PanResponder.create({
       onMoveShouldSetPanResponderCapture: (_, g) => Math.abs(g.dx) > 8 && Math.abs(g.dx) > Math.abs(g.dy),
       onPanResponderGrant: () => setScrollOn(false),
@@ -282,13 +298,18 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
   const tmrEvents = events.filter((e) => e.date === tomorrow);
   const needLog = !logs[now] && settings.dailyOn && hhmm() >= settings.dailyTime;
 
-  const upcoming = events
+  // Upcoming events in date order. A one-day event that falls inside a multi-day
+  // event (a train during a trip) is listed under that trip, with its own date.
+  const sortKey = (e) => `${e.date < now ? '' : e.date}|${lastDay(e) !== e.date ? '0' : e.time ? '2' + e.time : '1'}`;
+  const soon = events
     .filter((e) => lastDay(e) >= now && e.date <= addDays(now, 14))
-    // By day; within a day, multi-day and all-day events first, then by start time.
-    .map((e) => ({ e, day: e.date < now ? '' : e.date, k: lastDay(e) !== e.date ? '0' : e.time ? '2' + e.time : '1' }))
-    .sort((a, b) => (a.day + '|' + a.k).localeCompare(b.day + '|' + b.k))
+    .sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
+  const trips = soon.filter((e) => lastDay(e) !== e.date);
+  const parentOf = (e) => (lastDay(e) === e.date ? trips.find((t) => t.date <= e.date && e.date <= lastDay(t)) : null);
+  const upcoming = soon
+    .filter((e) => !parentOf(e))
     .slice(0, 6)
-    .map(({ e, day }, i, all) => ({ e, first: i === 0 || all[i - 1].day !== day }));
+    .map((e) => ({ e, kids: soon.filter((k) => parentOf(k) === e) }));
 
   const saveLog = async () => {
     const text = draft.trim();
@@ -301,6 +322,7 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
         putLogs((p) => { const n = { ...p }; delete n[date]; return n; });
         flash('기록을 비웠어요');
       }
+      ease();
       setEditing(true);
       return;
     }
@@ -308,6 +330,7 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
     const same = prev && prev.text === text && (prev.feel || '') === fl;
     const keep = same ? prev.tags || null : null;
     putLogs((p) => ({ ...p, [date]: { date, text, feel: fl, tags: keep, updatedAt: Date.now() } }));
+    ease();
     setEditing(false);
     flash('기록을 저장했어요');
     if (keep || !apiKey) return;
@@ -343,7 +366,12 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
           <Text style={s.h1}>{`${y}년 ${m + 1}월`}</Text>
           <View style={s.row}>
             <IconBtn s={s} c={c} name="chevron-back" label="이전 달" onPress={() => slideMonth(-1)} />
-            <Pressable style={s.pill} onPress={() => openDay(today())}><Text style={s.pillText}>오늘</Text></Pressable>
+            <Pressable style={s.pill} onPress={() => {
+              const t = today();
+              const diff = (parse(t).getFullYear() - y) * 12 + parse(t).getMonth() - m;
+              if (diff) slideMonth(diff > 0 ? 1 : -1, 0, t);
+              setSel(t);
+            }}><Text style={s.pillText}>오늘</Text></Pressable>
             <IconBtn s={s} c={c} name="chevron-forward" label="다음 달" onPress={() => slideMonth(1)} />
           </View>
         </View>
@@ -364,8 +392,8 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
         <View style={s.wd}>
           {WD.map((w) => <Text key={w} style={s.wdText}>{w}</Text>)}
         </View>
-        <View
-          style={{ overflow: 'hidden', height: weeksIn(month) * CELL_H }}
+        <Animated.View
+          style={{ overflow: 'hidden', height: calH }}
           onLayout={(e) => { const w = e.nativeEvent.layout.width; calWRef.current = w; setCalW(w); }}
           {...swipe.panHandlers}
         >
@@ -379,7 +407,7 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
               />
             ))}
           </Animated.View>
-        </View>
+        </Animated.View>
 
         <Text style={s.h2}>{(sel === now ? '오늘, ' : '') + fmtShort(sel)}</Text>
 
@@ -476,14 +504,14 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
               {editing ? (
                 <View style={[s.row, { gap: 8 }]}>
                   {!!log && (
-                    <Pressable style={s.ghost} onPress={() => { resetDraft(); setEditing(false); Keyboard.dismiss(); }}>
+                    <Pressable style={s.ghost} onPress={() => { ease(); resetDraft(); setEditing(false); Keyboard.dismiss(); }}>
                       <Text style={s.body}>취소</Text>
                     </Pressable>
                   )}
                   <Pressable style={s.btn} onPress={saveLog}><Text style={s.btnText}>기록 저장</Text></Pressable>
                 </View>
               ) : (
-                <Pressable style={[s.ghostLine, s.row, { gap: 4 }]} onPress={() => setEditing(true)}>
+                <Pressable style={[s.ghostLine, s.row, { gap: 4 }]} onPress={() => { ease(); setEditing(true); }}>
                   <Ionicons name="create-outline" size={16} color={c.ink} />
                   <Text style={s.body}>수정</Text>
                 </Pressable>
@@ -505,24 +533,36 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
         {upcoming.length === 0 ? (
           <Text style={[s.muted, s.empty]}>2주 안에 잡힌 일정이 없어요.</Text>
         ) : (
-          upcoming.map(({ e, first }) => {
+          upcoming.map(({ e, kids }) => {
             const md = (d) => { const q = parse(d); return `${q.getMonth() + 1}/${q.getDate()} ${WD[q.getDay()]}`; };
             const multi = lastDay(e) !== e.date;
             const lbl = e.date < now ? '진행 중' : e.date === now ? '오늘' : e.date === tomorrow ? '내일' : md(e.date);
             return (
-              <Pressable key={e.id} style={[s.item, !first && { paddingTop: 2 }]} onPress={() => openDay(e.date < now ? now : e.date)}>
-                {/* The day is written once; later events of the same day sit under it. */}
-                <View style={{ width: 68, alignSelf: 'flex-start', paddingTop: 2 }}>
-                  {first && <Text style={s.itemTime}>{multi && e.date >= now ? md(e.date) : lbl}</Text>}
-                  {first && multi && <Text style={[s.itemTime, { fontSize: 12 }]}>~{md(lastDay(e))}</Text>}
-                </View>
-                <View style={s.fill}>
-                  <Text style={s.body}>{e.title}</Text>
-                  {!!(e.time || e.people || e.place || (multi && !first)) && (
-                    <Text style={s.small}>{[multi && !first ? `~${md(lastDay(e))}` : '', timeRange(e), e.people, e.place].filter(Boolean).join(' · ')}</Text>
-                  )}
-                </View>
-              </Pressable>
+              <View key={e.id}>
+                <Pressable style={s.item} onPress={() => openDay(e.date < now ? now : e.date)}>
+                  <View style={{ width: 68, alignSelf: 'flex-start', paddingTop: 2 }}>
+                    <Text style={s.itemTime}>{multi && e.date >= now ? md(e.date) : lbl}</Text>
+                    {multi && <Text style={[s.itemTime, { fontSize: 12 }]}>~{md(lastDay(e))}</Text>}
+                  </View>
+                  <View style={s.fill}>
+                    <Text style={s.body}>{e.title}</Text>
+                    {!!(e.time || e.people || e.place) && <Text style={s.small}>{[timeRange(e), e.people, e.place].filter(Boolean).join(' · ')}</Text>}
+                  </View>
+                </Pressable>
+                {kids.length > 0 && (
+                  <View style={s.kids}>
+                    {kids.map((k) => (
+                      <Pressable key={k.id} style={s.kid} onPress={() => openDay(k.date)}>
+                        <Text style={[s.itemTime, { width: 48 }]}>{k.date === now ? '오늘' : k.date === tomorrow ? '내일' : md(k.date)}</Text>
+                        <View style={s.fill}>
+                          <Text style={s.body}>{k.title}</Text>
+                          {!!(k.time || k.people || k.place) && <Text style={s.small}>{[timeRange(k), k.people, k.place].filter(Boolean).join(' · ')}</Text>}
+                        </View>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
+              </View>
             );
           })
         )}
@@ -545,6 +585,14 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
 // One month of the calendar: only the weeks that hold its days. The strip around it
 // is clipped to the current month's height, so a taller neighbour doesn't add a gap.
 const CELL_H = 54;
+// Smooth out the next layout change (lists growing, sections appearing).
+const ease = (ms = 240) =>
+  LayoutAnimation.configureNext({
+    duration: ms,
+    create: { type: 'easeInEaseOut', property: 'opacity' },
+    update: { type: 'easeInEaseOut' },
+    delete: { type: 'easeInEaseOut', property: 'opacity' },
+  });
 const weeksIn = (first) => Math.ceil((first.getDay() + new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate()) / 7);
 function MonthGrid({ s, c, first, width, sel, now, byDate, logs, openDay }) {
   const y = first.getFullYear();
@@ -600,7 +648,7 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
   const [full, setFull] = useState(false);
   const fullRef = useRef(false);
   const grow = (v) => {
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    LayoutAnimation.configureNext({ duration: 340, update: { type: 'spring', springDamping: 0.86 } });
     fullRef.current = v;
     setFull(v);
   };
@@ -622,7 +670,7 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
             Animated.spring(drag, { toValue: 0, useNativeDriver: true }).start();
             grow(false);
           } else if (tap || g.dy > 80 || g.vy > 0.8) {
-            Animated.timing(drag, { toValue: 700, duration: 180, useNativeDriver: true }).start(() => closeRef.current());
+            Animated.timing(drag, { toValue: 700, duration: 220, easing: Easing.in(Easing.cubic), useNativeDriver: true }).start(() => closeRef.current());
           } else {
             Animated.spring(drag, { toValue: 0, useNativeDriver: true }).start();
           }
@@ -1113,6 +1161,8 @@ function makeStyles(c) {
 
     sh: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 },
     shBtn: { flexDirection: 'row', alignItems: 'center', gap: 2, paddingHorizontal: 8, height: 32 },
+    kids: { marginLeft: 86, marginBottom: 6, borderLeftWidth: 2, borderLeftColor: c.line, paddingLeft: 12 },
+    kid: { flexDirection: 'row', alignItems: 'flex-start', gap: 8, paddingVertical: 6 },
     item: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10, paddingHorizontal: 8, borderRadius: 8 },
     itemTime: { width: 46, fontSize: 13, color: c.muted, fontVariant: ['tabular-nums'] },
     delBtn: { paddingHorizontal: 6, paddingVertical: 4 },
