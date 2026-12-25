@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   ActivityIndicator,
   Animated,
+  LayoutAnimation,
   Easing,
   AppState,
   Keyboard,
@@ -283,8 +284,11 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
 
   const upcoming = events
     .filter((e) => lastDay(e) >= now && e.date <= addDays(now, 14))
-    .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')))
-    .slice(0, 6);
+    // By day; within a day, multi-day and all-day events first, then by start time.
+    .map((e) => ({ e, day: e.date < now ? '' : e.date, k: lastDay(e) !== e.date ? '0' : e.time ? '2' + e.time : '1' }))
+    .sort((a, b) => (a.day + '|' + a.k).localeCompare(b.day + '|' + b.k))
+    .slice(0, 6)
+    .map(({ e, day }, i, all) => ({ e, first: i === 0 || all[i - 1].day !== day }));
 
   const saveLog = async () => {
     const text = draft.trim();
@@ -361,11 +365,11 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
           {WD.map((w) => <Text key={w} style={s.wdText}>{w}</Text>)}
         </View>
         <View
-          style={{ overflow: 'hidden' }}
+          style={{ overflow: 'hidden', height: weeksIn(month) * CELL_H }}
           onLayout={(e) => { const w = e.nativeEvent.layout.width; calWRef.current = w; setCalW(w); }}
           {...swipe.panHandlers}
         >
-          <Animated.View style={{ flexDirection: 'row', width: calW * 3 || '300%', transform: [{ translateX: Animated.subtract(calX, calW) }] }}>
+          <Animated.View style={{ flexDirection: 'row', alignItems: 'flex-start', width: calW * 3 || '300%', transform: [{ translateX: Animated.subtract(calX, calW) }] }}>
             {[-1, 0, 1].map((k) => (
               <MonthGrid
                 key={`${y}-${m + k}`}
@@ -501,19 +505,22 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
         {upcoming.length === 0 ? (
           <Text style={[s.muted, s.empty]}>2주 안에 잡힌 일정이 없어요.</Text>
         ) : (
-          upcoming.map((e) => {
+          upcoming.map(({ e, first }) => {
             const md = (d) => { const q = parse(d); return `${q.getMonth() + 1}/${q.getDate()} ${WD[q.getDay()]}`; };
             const multi = lastDay(e) !== e.date;
             const lbl = e.date < now ? '진행 중' : e.date === now ? '오늘' : e.date === tomorrow ? '내일' : md(e.date);
             return (
-              <Pressable key={e.id} style={s.item} onPress={() => openDay(e.date < now ? now : e.date)}>
-                <View style={{ width: 68 }}>
-                  <Text style={s.itemTime}>{multi && e.date >= now ? md(e.date) : lbl}</Text>
-                  {multi && <Text style={[s.itemTime, { fontSize: 12 }]}>~{md(lastDay(e))}</Text>}
+              <Pressable key={e.id} style={[s.item, !first && { paddingTop: 2 }]} onPress={() => openDay(e.date < now ? now : e.date)}>
+                {/* The day is written once; later events of the same day sit under it. */}
+                <View style={{ width: 68, alignSelf: 'flex-start', paddingTop: 2 }}>
+                  {first && <Text style={s.itemTime}>{multi && e.date >= now ? md(e.date) : lbl}</Text>}
+                  {first && multi && <Text style={[s.itemTime, { fontSize: 12 }]}>~{md(lastDay(e))}</Text>}
                 </View>
                 <View style={s.fill}>
                   <Text style={s.body}>{e.title}</Text>
-                  {!!(e.time || e.people || e.place) && <Text style={s.small}>{[timeRange(e), e.people, e.place].filter(Boolean).join(' · ')}</Text>}
+                  {!!(e.time || e.people || e.place || (multi && !first)) && (
+                    <Text style={s.small}>{[multi && !first ? `~${md(lastDay(e))}` : '', timeRange(e), e.people, e.place].filter(Boolean).join(' · ')}</Text>
+                  )}
                 </View>
               </Pressable>
             );
@@ -535,12 +542,15 @@ function CalendarTab({ s, c, events, logs, byDate, sel, month, setMonth, openDay
   );
 }
 
-// One month of the calendar, always six weeks tall so neighbouring months line up.
+// One month of the calendar: only the weeks that hold its days. The strip around it
+// is clipped to the current month's height, so a taller neighbour doesn't add a gap.
+const CELL_H = 54;
+const weeksIn = (first) => Math.ceil((first.getDay() + new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate()) / 7);
 function MonthGrid({ s, c, first, width, sel, now, byDate, logs, openDay }) {
   const y = first.getFullYear();
   const m = first.getMonth();
   const lead = first.getDay();
-  const cells = Array.from({ length: 42 }, (_, i) => ymd(new Date(y, m, 1 - lead + i)));
+  const cells = Array.from({ length: weeksIn(first) * 7 }, (_, i) => ymd(new Date(y, m, 1 - lead + i)));
   return (
     <View style={[s.grid, { width: width || '33.333%' }]}>
       {cells.map((d) => {
@@ -584,8 +594,16 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
     return () => { show.remove(); hide.remove(); };
   }, []);
 
-  // Drag the top bar down (or tap it) to put the sheet away.
+  // Drag the top bar up to make the sheet full height; drag it down (or tap it)
+  // to shrink it back, and down again to put it away.
   const drag = useRef(new Animated.Value(0)).current;
+  const [full, setFull] = useState(false);
+  const fullRef = useRef(false);
+  const grow = (v) => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    fullRef.current = v;
+    setFull(v);
+  };
   const closeRef = useRef(onClose);
   closeRef.current = () => { Keyboard.dismiss(); onClose(); };
   const pan = useMemo(
@@ -593,10 +611,17 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
       PanResponder.create({
         onStartShouldSetPanResponder: () => true,
         onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 4,
-        onPanResponderMove: (_, g) => drag.setValue(Math.max(0, g.dy)),
+        // Upward drags get a little rubber-band give; the real growth happens on release.
+        onPanResponderMove: (_, g) => drag.setValue(g.dy > 0 ? g.dy : g.dy / 4),
         onPanResponderRelease: (_, g) => {
           const tap = Math.abs(g.dy) < 6 && Math.abs(g.dx) < 6;
-          if (tap || g.dy > 80 || g.vy > 0.8) {
+          if (!tap && (g.dy < -30 || g.vy < -0.5)) {
+            Animated.spring(drag, { toValue: 0, useNativeDriver: true }).start();
+            if (!fullRef.current) grow(true);
+          } else if (fullRef.current && !tap && (g.dy > 60 || g.vy > 0.8)) {
+            Animated.spring(drag, { toValue: 0, useNativeDriver: true }).start();
+            grow(false);
+          } else if (tap || g.dy > 80 || g.vy > 0.8) {
             Animated.timing(drag, { toValue: 700, duration: 180, useNativeDriver: true }).start(() => closeRef.current());
           } else {
             Animated.spring(drag, { toValue: 0, useNativeDriver: true }).start();
@@ -610,6 +635,8 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
   useEffect(() => {
     if (open) {
       drag.setValue(0);
+      fullRef.current = false;
+      setFull(false);
       setPick(null);
       setF({
         title: ev?.title || '', date: ev?.date || date, endDate: ev?.endDate || '', time: ev?.time || '', end: ev?.endTime || '',
@@ -657,7 +684,7 @@ function EventSheet({ s, c, open, ev, date, onClose, onSave }) {
     <Modal visible={open} transparent animationType="slide" onRequestClose={() => closeRef.current()}>
       <View style={s.fill}>
         <Pressable style={s.scrim} onPress={() => closeRef.current()} />
-        <Animated.View style={[s.sheet, { bottom: kb, maxHeight: screenH - kb - insets.top - 12, transform: [{ translateY: drag }] }]}>
+        <Animated.View style={[s.sheet, { bottom: kb, maxHeight: screenH - kb - insets.top - 12, ...(full && { height: screenH - kb - insets.top - 12 }), transform: [{ translateY: drag }] }]}>
           <View {...pan.panHandlers} style={s.sheetTop} accessibilityRole="button" accessibilityLabel="닫기">
             <View style={s.grab} />
             <Text style={[s.h2, { marginTop: 0, marginBottom: 0 }]}>{ev?.id ? '일정 수정' : '새 일정'}</Text>
@@ -1025,7 +1052,6 @@ function Wheel({ s, value, fallback, onChange, onDone, mode = 'time', min }) {
         mode={mode}
         display="spinner"
         locale="ko-KR"
-        minuteInterval={mode === 'time' ? 5 : undefined}
         minimumDate={min ? parse(min) : undefined}
         themeVariant={dark ? 'dark' : 'light'}
         onChange={(e, d) => {
@@ -1079,7 +1105,7 @@ function makeStyles(c) {
     wd: { flexDirection: 'row', marginTop: 6 },
     wdText: { width: `${100 / 7}%`, textAlign: 'center', fontSize: 12, color: c.muted, paddingVertical: 6 },
     grid: { flexDirection: 'row', flexWrap: 'wrap' },
-    cell: { width: `${100 / 7}%`, height: 54, alignItems: 'center', paddingTop: 4 },
+    cell: { width: `${100 / 7}%`, height: CELL_H, alignItems: 'center', paddingTop: 4 },
     num: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
     numText: { fontSize: 15, color: c.ink },
     dots: { flexDirection: 'row', gap: 3, height: 8, alignItems: 'center', marginTop: 2 },
