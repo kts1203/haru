@@ -4,6 +4,7 @@ import {
   Animated,
   LayoutAnimation,
   Easing,
+  Linking,
   AppState,
   Keyboard,
   KeyboardAvoidingView,
@@ -28,6 +29,7 @@ import { WD, addDays, dateSpan, daysBetween, fmtDay, fmtShort, lastDay, parse, p
 import { DEFAULT_SETTINGS, getApiKey, loadAll, saveEvents, saveLogs, saveSettings, setApiKey } from './src/storage';
 import * as N from './src/notify';
 import { ask, errorText, tagLog } from './src/ai';
+import * as Sync from './src/sync';
 
 const LIGHT = {
   bg: '#ffffff', side: '#f7f7f5', hover: '#efefed', ink: '#37352f', strong: '#1a1a1a', muted: '#8b8a85',
@@ -77,6 +79,11 @@ function Main() {
   const [toast, setToast] = useState('');
   const toastT = useRef();
   const logRef = useRef(null);
+  const [user, setUser] = useState(null);
+  const [syncInfo, setSyncInfo] = useState({ busy: false, at: null, error: false });
+  const dataRef = useRef({ events, logs, settings });
+  dataRef.current = { events, logs, settings };
+  const syncT = useRef();
 
   const flash = useCallback((t) => {
     setToast(t);
@@ -95,8 +102,68 @@ function Main() {
       setKey(k);
       setPerm(p);
       setLoaded(true);
+      const [u, at] = await Promise.all([Sync.currentUser().catch(() => null), Sync.lastSyncAt()]);
+      setSyncInfo((x) => ({ ...x, at }));
+      setUser(u);
     })();
   }, []);
+
+  // ---- sync ----
+  // Server changes merge into whatever is on screen now, item by item.
+  const applyRemote = useCallback((changes) => {
+    ease();
+    const ev = changes.filter(([k]) => k.startsWith('event:'));
+    const lg = changes.filter(([k]) => k.startsWith('log:'));
+    const st = changes.find(([k]) => k === 'settings:main');
+    if (ev.length)
+      setEvents((prev) => {
+        const m = new Map(prev.map((e) => [e.id, e]));
+        for (const [k, v] of ev) { const id = k.slice(6); if (v === undefined) m.delete(id); else m.set(id, v); }
+        const next = [...m.values()];
+        saveEvents(next).catch(() => {});
+        return next;
+      });
+    if (lg.length)
+      setLogs((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of lg) { const d = k.slice(4); if (v === undefined) delete next[d]; else next[d] = v; }
+        saveLogs(next).catch(() => {});
+        return next;
+      });
+    if (st?.[1]) {
+      const next = { ...DEFAULT_SETTINGS, ...st[1] };
+      setSettingsState(next);
+      saveSettings(next).catch(() => {});
+    }
+  }, []);
+
+  const runSync = useCallback(async () => {
+    if (!Sync.enabled) return;
+    setSyncInfo((x) => ({ ...x, busy: true }));
+    const r = await Sync.syncNow(() => dataRef.current, applyRemote).catch(() => ({ ok: false, reason: 'error' }));
+    setSyncInfo((x) => ({ busy: false, at: r.ok ? r.at : x.at, error: !r.ok && r.reason !== 'out' }));
+    return r;
+  }, [applyRemote]);
+
+  // Upload shortly after each change, so several quick edits go up together.
+  const syncSoon = () => {
+    clearTimeout(syncT.current);
+    syncT.current = setTimeout(runSync, 1500);
+  };
+
+  useEffect(() => Sync.onAuth((u) => setUser(u)), []);
+
+  // The sign-in link in the email opens the app at haru://auth.
+  useEffect(() => {
+    const handle = (url) =>
+      Sync.handleAuthUrl(url)
+        .then((ok) => { if (ok) { setTab('set'); flash('로그인했어요. 기록을 동기화할게요'); } })
+        .catch((e) => flash(Sync.authErrorText(e)));
+    Linking.getInitialURL().then(handle).catch(() => {});
+    const sub = Linking.addEventListener('url', ({ url }) => handle(url));
+    return () => sub.remove();
+  }, [flash]);
+  useEffect(() => { if (loaded && user) runSync(); }, [loaded, user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Tapping a notification opens that day.
   useEffect(
@@ -115,10 +182,11 @@ function Main() {
       if (st === 'active') {
         setNow(today());
         N.permissionState().then(setPerm).catch(() => {});
+        runSync();
       }
     });
     return () => sub.remove();
-  }, []);
+  }, [runSync]);
 
   // Rebuild the phone's notification schedule whenever anything changes.
   useEffect(() => {
@@ -128,15 +196,22 @@ function Main() {
   }, [loaded, perm, events, logs, settings, now]);
 
   // ---- mutations ----
-  const putEvents = (next) => { ease(); setEvents(next); saveEvents(next).catch(() => flash('저장하지 못했어요')); };
+  const putEvents = (next) => {
+    ease();
+    Sync.markChanged({ events }, { events: next }).then(syncSoon);
+    setEvents(next);
+    saveEvents(next).catch(() => flash('저장하지 못했어요'));
+  };
   const putLogs = (fn) =>
     setLogs((prev) => {
       const next = fn(prev);
+      if (next !== prev) Sync.markChanged({ logs: prev }, { logs: next }).then(syncSoon);
       saveLogs(next).catch(() => flash('저장하지 못했어요'));
       return next;
     });
   const putSettings = (patch) => {
     const next = { ...settings, ...patch };
+    Sync.markChanged({ settings }, { settings: next }).then(syncSoon);
     setSettingsState(next);
     saveSettings(next).catch(() => {});
   };
@@ -190,7 +265,7 @@ function Main() {
         {tab === 'chat' && <ChatTab {...{ s, c, events, logs, apiKey }} goSettings={() => switchTab('set')} />}
         {tab === 'set' && (
           <SettingsTab
-            {...{ s, c, settings, putSettings, perm, setPerm, apiKey, setKey, flash, events, logs }}
+            {...{ s, c, settings, putSettings, perm, setPerm, apiKey, setKey, flash, events, logs, user, syncInfo, runSync }}
           />
         )}
       </Animated.View>
@@ -903,7 +978,117 @@ function ChatTab({ s, c, events, logs, apiKey, goSettings }) {
 /* Settings                                                            */
 /* ------------------------------------------------------------------ */
 
-function SettingsTab({ s, c, settings, putSettings, perm, setPerm, apiKey, setKey, flash, events, logs }) {
+function AccountSection({ s, c, user, syncInfo, runSync, flash }) {
+  const [email, setEmail] = useState('');
+  const [sent, setSent] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => { if (user) setSent(false); }, [user]);
+
+  if (!Sync.enabled) return null;
+
+  const send = async () => {
+    const e = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return flash('이메일 주소를 확인해 주세요');
+    setBusy(true);
+    try {
+      await Sync.sendLink(e);
+      ease();
+      setSent(true);
+      flash('로그인 링크를 보냈어요. 메일함을 확인해 주세요');
+    } catch (err) {
+      flash(Sync.authErrorText(err));
+    }
+    setBusy(false);
+  };
+
+  const at = syncInfo.at ? new Date(syncInfo.at) : null;
+  const atText = at
+    ? `${ymd(at) === today() ? '오늘' : fmtShort(ymd(at))} ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
+    : '';
+
+  return (
+    <>
+      <Text style={s.gl}>계정 · 동기화</Text>
+      <View style={s.grp}>
+        {user ? (
+          <>
+            <View style={s.setItem}>
+              <View style={s.fill}>
+                <Text style={s.setTitle} numberOfLines={1}>{user.email}</Text>
+                <Text style={s.small}>
+                  {syncInfo.busy
+                    ? '동기화하는 중…'
+                    : syncInfo.error
+                      ? '동기화하지 못했어요. 인터넷 연결을 확인해 주세요. 기록은 휴대폰에 안전하게 있어요.'
+                      : at
+                        ? `자동으로 저장되고 있어요 · 마지막 동기화 ${atText}`
+                        : '자동으로 저장되고 있어요'}
+                </Text>
+              </View>
+              {syncInfo.busy ? (
+                <ActivityIndicator color={c.muted} />
+              ) : (
+                <Pressable style={s.ghostLine} onPress={() => runSync().then((r) => r?.ok && flash('동기화했어요'))}>
+                  <Text style={s.body}>지금</Text>
+                </Pressable>
+              )}
+            </View>
+            <View style={[s.setItem, s.topLine]}>
+              <Text style={[s.small, s.fill]}>로그아웃해도 이 휴대폰의 기록은 그대로 남아요.</Text>
+              <Pressable style={s.ghostLine} onPress={async () => { await Sync.signOut().catch(() => {}); flash('로그아웃했어요'); }}>
+                <Text style={s.body}>로그아웃</Text>
+              </Pressable>
+            </View>
+          </>
+        ) : (
+          <View style={[s.setItem, { alignItems: 'flex-start', flexDirection: 'column', gap: 10 }]}>
+            <View>
+              <Text style={s.setTitle}>로그인하고 자동 저장</Text>
+              <Text style={s.small}>
+                {sent
+                  ? `${email.trim()}로 로그인 링크를 보냈어요. 이 아이폰의 메일 앱에서 링크를 누르면 하루가 열리면서 로그인돼요. 메일이 안 보이면 스팸함도 확인해 주세요.`
+                  : '로그인하면 기록이 서버에 자동으로 저장돼요. 휴대폰을 바꾸거나 앱을 다시 깔아도 같은 이메일로 로그인하면 그대로 불러와요.'}
+              </Text>
+            </View>
+            {!sent && (
+              <TextInput
+                style={[s.input, { alignSelf: 'stretch' }]}
+                value={email}
+                onChangeText={setEmail}
+                placeholder="이메일 주소"
+                placeholderTextColor={c.muted}
+                keyboardType="email-address"
+                textContentType="emailAddress"
+                autoComplete="email"
+                autoCapitalize="none"
+                autoCorrect={false}
+              />
+            )}
+            <View style={[s.row, { gap: 8 }]}>
+              {sent ? (
+                <>
+                  <Pressable style={[s.btn, busy && { opacity: 0.35 }]} disabled={busy} onPress={send}>
+                    {busy ? <ActivityIndicator color={c.btnInk} /> : <Text style={s.btnText}>다시 보내기</Text>}
+                  </Pressable>
+                  <Pressable style={s.ghostLine} onPress={() => { ease(); setSent(false); }}>
+                    <Text style={s.body}>이메일 바꾸기</Text>
+                  </Pressable>
+                </>
+              ) : (
+                <Pressable style={[s.btn, (busy || !email.trim()) && { opacity: 0.35 }]} disabled={busy || !email.trim()} onPress={send}>
+                  {busy ? <ActivityIndicator color={c.btnInk} /> : <Text style={s.btnText}>로그인 링크 받기</Text>}
+                </Pressable>
+              )}
+            </View>
+          </View>
+        )}
+      </View>
+    </>
+  );
+}
+
+function SettingsTab({ s, c, settings, putSettings, perm, setPerm, apiKey, setKey, flash, events, logs, user, syncInfo, runSync }) {
   const [pick, setPick] = useState(null); // null | 'dailyTime' | 'remindTime'
   const [keyDraft, setKeyDraft] = useState('');
   const [count, setCount] = useState(null);
@@ -929,6 +1114,8 @@ function SettingsTab({ s, c, settings, putSettings, perm, setPerm, apiKey, setKe
     <KeyboardAvoidingView style={s.fill} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
         <Text style={[s.h1, { marginBottom: 18 }]}>설정</Text>
+
+        <AccountSection {...{ s, c, user, syncInfo, runSync, flash }} />
 
         <Text style={s.gl}>알림</Text>
         <View style={s.grp}>
@@ -1015,7 +1202,11 @@ function SettingsTab({ s, c, settings, putSettings, perm, setPerm, apiKey, setKe
         <Text style={s.gl}>기록</Text>
         <View style={s.grp}>
           <View style={s.setItem}>
-            <Text style={s.small}>일정 {events.length}개 · 하루 기록 {Object.keys(logs).length}일. 모든 기록은 이 휴대폰 안에만 저장돼요. AI에게 물을 때만 Claude API로 보내져요.</Text>
+            <Text style={s.small}>일정 {events.length}개 · 하루 기록 {Object.keys(logs).length}일.{' '}
+              {user
+                ? '휴대폰에 저장되고, 내 계정 서버에도 자동으로 백업돼요. 내 계정으로만 볼 수 있어요. AI에게 물을 때 Claude API로 보내져요.'
+                : '지금은 이 휴대폰 안에만 저장돼요. 위에서 로그인하면 자동으로 백업돼요. AI에게 물을 때만 Claude API로 보내져요.'}
+            </Text>
           </View>
         </View>
       </ScrollView>

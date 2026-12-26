@@ -4,6 +4,7 @@
     "slug": "haru-app",
     "version": "1.0.0",
     "orientation": "portrait",
+    "scheme": "haru",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "ios": {
